@@ -67,6 +67,14 @@ codex mcp get poe2-mcp
 
 ---
 
+## `poe.ninja` Refresh Workflow / `poe.ninja` 새로고침 안내
+
+- **Cached Public Read vs. Immediate Refresh (공개 캐시 조회 vs 즉시 새로고침):** Viewing a public `characterPageUrl` does not require login, but `poe.ninja` background crawls update only every few hours (`Last fetched`). For an immediate refresh after in-game gear/gem/passive swaps, change zones (or return to character select) in PoE2 and click manual **Refresh** on your logged-in `poe.ninja` Account / character list page (`https://poe.ninja/poe2/account`). / 공개 캐릭터 페이지 조회는 로그인이 필요 없지만 자동 크롤링은 수 시간 간격으로 갱신됩니다. 즉시 반영하려면 게임 내에서 지역 이동(또는 캐릭터 선택 화면 복귀) 후 로그인된 `poe.ninja` 계정/캐릭터 목록에서 수동 **Refresh**를 실행하세요.
+- **One-Time Login in Host Visible Browser (호스트 내장 브라우저 1회 로그인 권장):** Logging into `poe.ninja` once in the host's visible browser (e.g., Orca built-in browser) persists cookies in that browser profile so the advisor can assist future refreshes directly without accessing credentials—pausing immediately for you if a Cloudflare/CAPTCHA check or expired login appears. Otherwise, refresh in your system browser and copy from **`IMPORT CODE FOR PATH OF BUILDING`** (not the **ACCOUNT** copy button) into `poe2_import_pob(mode="clipboard")`. / 호스트 내장 브라우저에서 `poe.ninja`에 1회 로그인해 두면 이후 새로고침을 바로 보조할 수 있으며(캡차·로그인 만료 시 즉시 사용자에게 요청), 미사용 시 기본 브라우저에서 수동 새로고침 후 **IMPORT CODE FOR PATH OF BUILDING** 코드를 복사해 가져옵니다.
+- **v1 vs. v2 Scope (버전 범위):** v1 relies on `poe.ninja` to avoid GGG OAuth app registration delays; browserless direct API refresh via an official GGG OAuth client is planned as a future v2 option. / v1은 GGG OAuth 앱 심사 지연을 피하기 위해 `poe.ninja`를 사용하며, 공식 GGG OAuth 클라이언트 기반 무브라우저 직접 API 새로고침은 향후 v2 옵션입니다.
+
+---
+
 ## Documentation & Manifests / 문서 및 매니페스트
 
 - Detailed Architecture & Design: [detailed_design.md](detailed_design.md)
