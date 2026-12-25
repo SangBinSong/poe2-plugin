@@ -2,12 +2,13 @@
 
 * **Author:** SangBinSong
 * **Date:** 2026-12-25
-* **Status:** Draft (derived from reviewed [concepts_brief.md](concepts_brief.md) and [HANDOFF.md](HANDOFF.md))
+* **Status:** Revised Draft (Post-EGM Review; derived from [concepts_brief.md](concepts_brief.md) and [HANDOFF.md](HANDOFF.md))
+* **Runtime:** Node.js 22 LTS (TypeScript, `@modelcontextprotocol/sdk`, `stdio` transport) + Out-of-Process Lua 5.1/LuaJIT Worker
 * **Target Hosts:** Codex and Antigravity on Windows (Kakao PoE2 first; GGG/Steam in Post-v1)
 
 ---
 
-## 1. Scope & Architecture Overview (v1 MVP)
+## 1. Scope, Glossary & Architecture Overview (v1 MVP)
 
 The plugin helps a Path of Exile 2 (PoE2) player attach a character and a build guide once, then ask what to upgrade next based on their current leveling/progression stage.
 
@@ -16,246 +17,406 @@ The plugin helps a Path of Exile 2 (PoE2) player attach a character and a build 
 * **No desktop PoB2 assumption:** Uses a reduced headless PoB2 runtime subset extracted locally on opt-in approval.
 * **No upstream PoB2 contributions:** Consumes tagged official releases read-only.
 
-### Layer Split
+### 1.1 Glossary & References
+
+* **PoB2:** [Path of Building for PoE2](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2) — open-source desktop build calculator whose tagged headless runtime performs deterministic build math.
+* **GGG:** Grinding Gear Games — developer of PoE2 and operator of the global account/OAuth ecosystem ([developer docs](https://www.pathofexile.com/developer/docs)).
+* **Codex / Antigravity:** Target AI host environments on Windows supporting portable MCP servers and plugins ([Codex plugin docs](https://developers.openai.com/plugins/build/plugins), [Antigravity plugin docs](https://antigravity.google/docs/build-plugins/)).
+* **`POESESSID`:** Path of Exile browser session cookie used for web authentication; never requested, read, or stored by this plugin.
+* **Spirit reservations:** PoE2 persistent resource pool consumed by active auras, heralds, and persistent buffs.
+* **Skill layer:** Host-side markdown instructions (`SKILL.md`) and prompt logic packaged alongside the MCP server that orchestrates user interactions, localization, and guide reasoning.
+
+### 1.2 Layer Split
 
 | Layer | Responsibility |
 | --- | --- |
-| **MCP Server (deterministic local engine)** | Character snapshot ingest & validation, local state store & file locking, opt-in PoB2 runtime manager, reduced headless PoB2 worker, calculation & delta simulation, guide fetching/parsing into normalized schema, sanitized diagnostics. |
-| **Skill / Host AI (reasoning layer)** | Guided onboarding & refresh prompts, guide stage matching, prerequisite-aware upgrade ranking, evidence-backed Korean/English explanations, explicit uncertainty & missing-field disclosure. |
+| **MCP Server (deterministic local engine)** | Character slot management, PoB-code & local `.build` ingestion/validation, content-addressed snapshot store & Win32 locking, opt-in PoB2 runtime acquisition, out-of-process Lua worker lifecycle, build summary & isolated batch delta simulation, sanitized diagnostics. |
+| **Skill / Host AI (reasoning layer)** | Guided onboarding & Kakao-to-global transfer prompts, Korean/English localization, web guide reading (e.g., Mobalytics) & stage matching, prerequisite-aware upgrade ranking, explicit disclosure of `stale`, `missingFields`, `sourceUpdatedAt`, and model-exposed character fields. |
 
-### Explicitly Out of Scope (v1)
+### 1.3 Explicitly Out of Scope (v1)
 
-* Unattended/background account auto-refresh (GGG OAuth registration is currently paused; poe.ninja character/PoB APIs are closed).
+* Unattended/background account auto-refresh ([GGG OAuth](https://www.pathofexile.com/developer/docs) new app registration is paused; [poe.ninja API](https://poe.ninja/docs/api) excludes character/PoB endpoints).
 * Direct Kakao website scraping or browser automation in distributed builds.
 * Desktop PoB2 bridge integration (parked alternative; requires separate approval).
+* MCP-side SPA/Cloudflare web scraping (e.g., Mobalytics DOM/JS parsing is out of scope for the deterministic MCP server; web guides are interpreted by the Skill / Host AI).
 * Trade/market pricing and budget optimization.
 * Game client modification.
 
 ---
 
-## 2. Pluggable `CharacterSource` Interface (Auto-Refresh Seam)
+## 2. Character Workflows & Guided Import
 
-All character ingestion goes through a single internal interface so v1 ships with **poe.ninja guided PoB-code import**, while future sources can be plugged in without modifying calculation, state, or Skill layers.
+> **Design Note:** A polymorphic character-source interface was intentionally omitted. v1 has a single import mechanism, and baking manual clipboard/file inputs into an interface does not fit future OAuth or bridge sources. The true architectural seam for future sources (`ggg_oauth`, `desktop_pob_bridge`) is the content-addressed snapshot store (`snapshots\<char_id>\<sha256>.xml` + `state.json`).
 
-```ts
-export type CharacterSourceKind = "poe_ninja_guided_code"; // future: "ggg_oauth" | "desktop_pob_bridge"
+### 2.1 Onboarding Paths
 
-export interface CharacterShortcut {
-  id: string;                 // local UUID
-  label: string;              // user-facing name/label
-  provider: "kakao" | "ggg" | "steam" | "unknown";
-  sourceKind: CharacterSourceKind;
-  characterPageUrl?: string;  // saved shortcut only; never scraped
-  expectedClass?: string;
-  expectedAscendancy?: string;
-  league?: string;            // optional; only if user-supplied or export-verified
-}
+1. **Path A — Guided poe.ninja Import:**
+   * Register a character slot via `poe2_character(action="register")` with `label`, `provider`, optional `characterPageUrl` (saved separately from `guideUrl`), `expectedClass?`, and `expectedAscendancy?`.
+   * The Skill layer owns all user-facing instructions: explaining [poe.ninja](https://poe.ninja/ko/account) OAuth scope (90-day indexing, public profile default), [GGG application revocation](https://www.pathofexile.com/my-account/applications), and the [Kakao PoE](https://poe.kakaogames.com/) English transfer flow.
+2. **Path B — Direct PoB Code (1-Step Entry):**
+   * Players who already have a PoB code skip poe.ninja linking entirely.
+   * Calling `poe2_import_pob(target="character", mode=...)` when no `characterId` is provided and no active slot exists auto-creates a local character slot (`provider: "unknown"`, no `characterPageUrl` required) and ingests the snapshot in a single step.
 
-export interface SnapshotIngestResult {
-  status: "updated" | "unchanged" | "rejected";
-  xml?: string;               // canonical decoded XML (never returned raw to LLM)
-  contentHash?: string;       // SHA-256 of canonical decoded XML
-  sourceUpdatedAt: string | null; // null ("unknown") unless present in payload
-  localReadAt: string;        // ISO-8601 UTC timestamp
-  identityStatus: "export-verified" | "user-confirmed" | "mismatch" | "unknown";
-  missingFields: string[];
-  errorCode?: string;
-  guidance?: string;
-}
+### 2.2 Refresh Flow & Deterministic Stale-Clipboard Disambiguation
 
-export interface CharacterSource {
-  readonly kind: CharacterSourceKind;
-  getRefreshInstructions(char: CharacterShortcut): {
-    url?: string;
-    steps: string[];
-  };
-  ingest(
-    char: CharacterShortcut,
-    input: { mode: "clipboard" | "file" | "inline"; path?: string; code?: string }
-  ): Promise<SnapshotIngestResult>;
-}
-```
+1. **Optimistic Clipboard-First Option:** When the user triggers a refresh, the Skill may invoke `poe2_import_pob(target="character", mode="clipboard")` first; if the clipboard already holds a valid PoB2 code with a new `contentHash`, ingest completes in one turn without opening the browser.
+2. **Guided Browser Refresh + 1-Way Clipboard Hash:**
+   * `poe2_character(action="open_page")` computes an in-memory transient SHA-256 hash (`clipboardHashAtOpen`) of the current clipboard (never persisted, logged, or sent to the LLM) and opens the saved `characterPageUrl` in the system default browser.
+   * The player clicks **Refresh character** on poe.ninja, checks the last-import time, and copies the PoB code.
+   * When `poe2_import_pob(mode="clipboard")` runs next and sees `contentHash === previous.contentHash`, it compares the current clipboard SHA-256 against `clipboardHashAtOpen`:
+     * If `currentClipboardHash === clipboardHashAtOpen`: return `unchangedReason: "clipboard_unchanged"` (the previous code is still on the clipboard).
+     * If `currentClipboardHash !== clipboardHashAtOpen` (yet decoded XML hash matches): return `unchangedReason: "source_unchanged"` (poe.ninja has not picked up the in-game change yet; check cooldown/last-import time).
+     * Otherwise (e.g., `open_page` was not called in this session): return `unchangedReason: "unknown"`.
 
-### v1 Implementation: `PoeNinjaGuidedCodeSource`
+### 2.3 Windows OS Integration & Security Boundaries
 
-1. **Onboarding (first time):**
-   * Explain that poe.ninja receives the OAuth grant (90-day indexing, public profile default) and link to [poe.ninja account](https://poe.ninja/ko/account) and [GGG application revocation](https://www.pathofexile.com/my-account/applications).
-   * For Kakao players, instruct: sign in at [Kakao PoE](https://poe.kakaogames.com/) → click **English** → confirm the same global account → connect on poe.ninja in the same browser.
-   * Save the character page URL locally as a shortcut (separate from the guide URL).
-2. **Refresh flow (2 clicks on site):**
-   * `poe2_open_character_page` opens the saved `characterPageUrl` in the system default browser (or returns the URL + steps if launching is disabled).
-   * Player clicks **Refresh character** → checks last-import time → clicks **Copy PoB code**.
-   * Player invokes refresh; MCP reads the clipboard **once** (`mode: "clipboard"`, default) or a local file (`mode: "file"`). Neither mode polls or sends raw code into model context.
-   * `mode: "inline"` exists strictly as an opt-in fallback and must warn that pasting into chat exposes the text to the model.
+* **Browser Launch (`open_page`):** Enforce strict `https://` scheme and hostname allowlist (`poe.ninja`, `www.poe.ninja`). Reject all other schemes (`file://`, `javascript:`, UNC paths `\\...`) and shell metacharacters with `ERR_INVALID_URL`. Invoke the default browser via `execFile` / Win32 `ShellExecuteW` without shell interpolation (never `cmd /c start`).
+* **Clipboard Read (`mode: "clipboard"`):** Synchronous, single-shot UTF-8 read via Win32 clipboard API or `powershell.exe -NoProfile -Command` reading `[System.Windows.Forms.Clipboard]::GetText()` triggered strictly by explicit user command. Never poll in the background. Immediately discard non-PoB content in memory without logging or echoing.
+* **File Read (`mode: "file"`):** Validate path extension against `.txt`, `.xml`, `.pob` and check `fs.stat` size (`<= 512 KB`) before reading into memory. On any missing/unreadable/oversized file, return generic `ERR_FILE_READ_FAILED` without echoing contents or acting as a path-existence oracle.
+* **Inline Fallback (`mode: "inline"`):** Opt-in fallback only; the Skill must warn the user beforehand that pasting a PoB code into chat exposes the raw text to the host model.
 
 ---
 
-## 3. Input Validation, Privacy & Snapshot Integrity
+## 3. Input Validation, XML Security, Identity & Privacy
 
-### 3.1 Decompression-Bomb Protection
+### 3.1 Decompression & XML Security
 
-Before any XML parsing:
+Before any XML parsing or state mutation:
 
-1. **Raw input cap:** Reject payloads exceeding **512 KB** (`ERR_INPUT_TOO_LARGE`).
-2. **Format normalize & decode:** Trim whitespace, validate base64url alphabet (optionally stripping URL-safe wrappers if verified in Gate 1), decode bytes (`ERR_INVALID_ENCODING`).
-3. **Bounded zlib inflate:** Stream-inflate with a hard decompressed limit of **4 MB** and max compression ratio guard (e.g., 20:1 above 256 KB). Abort immediately on overflow (`ERR_DECOMPRESSION_LIMIT`).
-4. **No payload echoing:** Never echo raw input, clipboard contents, or partial XML in errors, logs, or diagnostics.
+1. **Raw input cap:** Reject inputs exceeding **512 KB** (`ERR_INPUT_TOO_LARGE`).
+2. **Base64url normalization:** Trim surrounding whitespace, validate padded or unpadded base64url alphabet, and decode bytes (`ERR_INVALID_ENCODING`).
+3. **Bounded streaming inflate:** Stream-inflate (RFC 1950 zlib; raw deflate fallback if verified in [Gate 1](#81-gate-1--real-poe2-pob-code-validation)) with a hard decompressed limit of **4 MB** (`ERR_DECOMPRESSION_LIMIT`). *Note: A compression-ratio heuristic (e.g., 20:1) is intentionally omitted to avoid false-rejecting verbose endgame PoB2 XML.*
+4. **XXE & Entity Expansion Defense:** Configure the XML parser to forbid `<!DOCTYPE>`, DTDs, external entities (XXE), and entity expansion (Billion Laughs) (`ERR_INVALID_XML`).
+5. **Canonicalization & Hash:** Define `canonicalDecodedXml` as UTF-8 decoded, trimmed, `\r\n` → `\n` normalized bytes. Compute `contentHash = sha256(canonicalDecodedXml)`.
+6. **Zero Payload Echoing:** Never echo raw clipboard text, base64 strings, or partial XML in tool errors, logs, or diagnostics.
 
 ### 3.2 Two-Tier Format & Identity Validation
 
-| Tier | Check | Action on Failure |
+| Tier | Check | Action on Failure / Ambiguity |
 | --- | --- | --- |
-| **Tier 1 (Hard Reject)** | Corrupt/invalid XML, missing PoB root (`<PathOfBuilding>`), PoE1 format instead of PoE2, or `class`/`ascendancy` mismatch against active character slot (unless user explicitly switches or registers a new character). | Reject (`status: "rejected"`). Preserve previous `latest.xml` intact with its existing timestamp/age. |
-| **Tier 2 (User Confirmation)** | Character name, account, or league absent from the PoB XML. | Accept structurally valid payload provisionally, return decoded `class`, `ascendancy`, `level`, and item/gem diff summary, and set `identityStatus: "user-confirmed"` (never claim automated match). |
+| **Tier 1 (Hard Reject)** | Invalid XML, missing PoB root, PoE1-instead-of-PoE2 format (**confirmed in [Gate 1](#81-gate-1--real-poe2-pob-code-validation):** PoE2 exports use `<PathOfBuilding2>` root tag rather than `<PathOfBuilding>`), or `class`/`ascendancy` mismatch against active slot (unless `confirmMismatch: true`). | Return `status: "rejected"` (`ERR_WRONG_GAME_OR_CLASS` or `ERR_INVALID_XML`). Active snapshot remains untouched. |
+| **Tier 2 (Pending Confirmation)** | Structurally valid PoE2 XML, but character name, account, or league are absent from the payload (**confirmed absent** in Gate 1 poe.ninja PoE2 export). | Write `<sha256>.xml` to the content-addressed store and record `pendingSnapshot` in `state.json` **without** replacing `activeSnapshotHash`. Return `status: "pending_confirmation"`, `identityStatus: "unconfirmed"`, `pendingHash`, decoded `class`/`ascendancy`/`level`, and `diffSummary`. Only when the user confirms via `poe2_import_pob(confirmHash=pendingHash)` does MCP promote `activeSnapshotHash = pendingHash` and set `identityStatus: "user-confirmed"`. |
 
-### 3.3 Freshness & Content Hash
+### 3.3 Freshness, Staleness & Privacy Redaction
 
-* Compute `contentHash = sha256(canonicalDecodedXml)`.
-* Store `sourceUpdatedAt` (`null` / displayed as `알 수 없음` unless explicitly present in payload; **never** inferred from `localReadAt`).
-* Store `localReadAt` separately.
-* If `contentHash === previous.contentHash`:
-  * Return `status: "unchanged"` (do **not** mark as freshly updated from server).
-  * Provide actionable guidance distinguishing:
-    1. *poe.ninja may not have fetched the in-game change yet* (check last-import time / cooldown), vs.
-    2. *the previous PoB code was still on the clipboard*.
-* On any failed refresh or decode error, preserve the prior snapshot and surface `stale: true` with its age (`localReadAt`).
-
-### 3.4 Privacy & Logging Rules
-
-* Never write raw PoB codes, account identifiers, cookies, tokens, or unredacted URLs to Git, logs, or diagnostic bundles.
-* Clipboard reads are strictly synchronous, single-shot, and triggered only by explicit user command.
+* `sourceUpdatedAt: string | null`: Set to `null` unless explicitly present in the decoded payload. **Never** infer `sourceUpdatedAt` from `localReadAt`. The Skill layer handles localized presentation (e.g., Korean/English display for `null`).
+* `localReadAt: string`: ISO-8601 UTC timestamp of the local ingest.
+* `stale: boolean`: Set to `true` on `activeSnapshot` if a subsequent refresh attempt failed or was rejected, preserving the prior valid snapshot and its age.
+* **LLM Context Redaction:** Strip account names, character names, and untrusted custom free-text notes from `poe2_get_build_summary` outputs before returning to the host model. The Skill must disclose to the user which structured build fields (class, level, items, gems, passives, stats) are sent to the host model.
 
 ---
 
-## 4. Shared Local State & Concurrency (Codex + Antigravity)
+## 4. Shared Local State, Windows Locking & Data Schemas
 
-Both hosts share a single Windows state directory:
+### 4.1 Directory Layout
+
+Both Codex and Antigravity share a single Windows state directory:
 
 ```text
 %LOCALAPPDATA%\poe2-mcp\          (override via POE2_MCP_HOME for isolated tests)
-├── state.json                    # schemaVersion, activeCharacterId, characters[], guides[], engine metadata
-├── state.lock                    # OS-level exclusive lock file (bounded wait, e.g., 10s timeout)
+├── state.json                    # schemaVersion: 1, activeCharacterId, characters[]
+├── state.lock                    # Win32 LockFileEx lock for state.json & snapshot pointers
+├── engine.lock                   # Win32 LockFileEx lock isolating long-running engine installs
 ├── snapshots\
 │   └── <char_id>\
-│       ├── latest.xml            # last accepted canonical XML (atomic temp+rename)
-│       └── prev.xml              # previous snapshot for diff/rollback
+│       └── <sha256>.xml          # immutable content-addressed canonical XML
 ├── engine\
-│   ├── active.json               # { version, installedAt, subsetSha256, verified }
+│   ├── active.json               # active engine version, subsetSha256, lastSelfTest
 │   └── <version>\                # extracted PoB2 runtime subset (e.g., v0.28.0)
-└── guides\
-    └── <guide_hash>.json         # cached normalized guide payload
+└── diagnostics.jsonl             # rolling sanitized ring buffer (max 200 entries)
 ```
 
-### Atomicity & Concurrency Rules
+### 4.2 Windows Concurrency & Atomic Commit Rules
 
-* **Locking:** Every mutating operation acquires an exclusive OS lock on `state.lock` (timeout → `ERR_STATE_LOCK_TIMEOUT`). Read-only calls acquire a shared lock or read atomically renamed files.
-* **Atomic writes:** Write to `<target>.tmp.<pid>`, fsync, then rename over `<target>`.
-* **Migrations:** When `schemaVersion` increases, copy `state.json` to `state.json.bak.<oldVersion>`, migrate on a temp copy, validate schema, then swap atomically.
-* **Multi-host safety:** Switching between Codex and Antigravity preserves the active character, attached guide, snapshot hashes, and installed engine version.
+* **Win32 `LockFileEx`:** Use OS-level `LockFileEx` on `state.lock` (shared lock for read-only calls, exclusive lock for state mutations; bounded 10s timeout with 50ms jittered backoff → `ERR_STATE_LOCK_TIMEOUT`). Never use `O_EXCL` lockfile-existence checks, which leak stale locks on process crash.
+* **Separated `engine.lock`:** `poe2_engine(action="install")` holds `engine.lock` during download, extraction, and self-test so concurrent character reads/imports are not blocked. `state.lock` is acquired only for the sub-millisecond `engine/active.json` pointer swap.
+* **Atomic Writes & AV Retry:** Write to `<target>.tmp.<pid>.<uuid>`, `fsync`, then `MoveFileExW` / rename over `<target>` with a transient-error retry backoff (5 retries, 20–200ms) to handle Windows Defender / AV scanner file handles.
+* **Single Atomic Commit Point:** Write immutable `snapshots\<char_id>\<sha256>.xml` first, compute in-memory diff against the current `activeSnapshotHash` file, then atomically update `state.json`. Unreferenced `<sha256>.xml` files beyond the last 5 snapshots per character and unreferenced old `engine\<old_version>\` directories are pruned lazily on server startup (avoiding Windows loaded-DLL delete failures while another host is running).
+* **Schema Version:** `schemaVersion: 1`. Fail cleanly with `ERR_UNSUPPORTED_STATE_VERSION` on unknown future versions rather than shipping speculative v2 migration code in v1.
 
----
+### 4.3 Formal State Schemas (TypeScript)
 
-## 5. Headless PoB2 v0.28.0 Worker & Opt-In Runtime Manager
+```ts
+export interface SnapshotMeta {
+  contentHash: string;          // SHA-256 of canonicalDecodedXml
+  sourceUpdatedAt: string | null;
+  localReadAt: string;          // ISO-8601 UTC
+  identityStatus: "export-verified" | "user-confirmed" | "unconfirmed";
+  missingFields: string[];
+  class: string;
+  ascendancy?: string;
+  level: number;
+}
 
-### 5.1 Verified Baseline (from `concepts_brief.md` & `HANDOFF.md`)
+export interface GuideRef {
+  guideId: string;              // SHA-256 of url (+ variant)
+  url: string;
+  kind: "pob_link" | "local_build_json" | "web_url_only";
+  attachedAt: string;           // ISO-8601 UTC
+  snapshotHash?: string;        // present only for PoB-backed guides
+  variant?: string;
+  lastConfirmedStage?: string;
+}
 
-* **Upstream tag:** `PathOfBuildingCommunity/PathOfBuilding-PoE2` `v0.28.0`
-* **Portable ZIP SHA-256:** `c16c5187a75c4ebab14875ec69bd3e67941423b14cc9077f838d424d90a71d60`
-* **Sizes:** Official ZIP `495,745,946` bytes (~496 MB) → extracted subset of `1,298` files totaling `41,636,090` bytes (~41.6 MB) (plus local re-zipped size measured at ~6.18 MB; **no official 6 MB distribution exists**).
-* **Subset contents:** Portable Lua files excluding `TreeData/0_*`, plus `HeadlessWrapper.lua`, `_SimpleGraphic.def.lua`, `lua51.dll`, `lua-utf8.dll`, `z.dll`, `zlib1.dll`, `manifest.xml`, `LICENSE.md`, `help.txt`.
-* **Known baseline anomaly:** Both full and reduced headless runs reported the same **12 missing node IDs** on synthetic inputs; tree coverage and desktop parity remain to be verified in Gate 2.
+export interface CharacterRecord {
+  id: string;                   // local UUID
+  label: string;
+  provider: "kakao" | "ggg" | "steam" | "unknown";
+  characterPageUrl?: string;    // saved shortcut only; never scraped
+  expectedClass?: string;
+  expectedAscendancy?: string;
+  league?: string;
+  activeSnapshot?: SnapshotMeta;
+  pendingSnapshot?: SnapshotMeta;
+  stale: boolean;               // true if last refresh attempt failed
+  lastRefreshError?: string;    // sanitized errorCode only
+  guide?: GuideRef;
+}
 
-### 5.2 Opt-In Acquisition & Rollback
+export interface StateFile {
+  schemaVersion: 1;
+  activeCharacterId: string | null;
+  characters: CharacterRecord[];
+}
 
-* Upstream binaries are **never committed to Git**.
-* `poe2_engine_status` checks installed version vs. compatible tagged release and reports update availability.
-* `poe2_engine_install` requires **`userApproved: true`** (refusal keeps existing version and flags incompatible snapshots):
-  1. Download tagged official PoB2 portable ZIP directly from GitHub Releases into a staging temp directory.
-  2. Verify SHA-256 digest against the pinned manifest hash (`ERR_ENGINE_HASH_MISMATCH`).
-  3. Extract only the verified subset into `engine/<version>.staging\`.
-  4. Run a smoke calculation self-test (synthetic baseline check) inside the staged runtime.
-  5. Only on pass: rename to `engine/<version>\` and atomically update `engine/active.json`.
-  6. On any failure: delete staging directory, preserve prior `engine/active.json` (automatic rollback).
-
-### 5.3 Worker Execution & Simulation Isolation
-
-* Spawn a local Lua 5.1/LuaJIT host process loading `lua51.dll` + `HeadlessWrapper.lua` with strict per-call timeout and memory bounds.
-* **No mutation during simulation:** `poe2_simulate_change` loads `snapshots/<char_id>/latest.xml` into an isolated in-memory/temp copy, applies the hypothetical item/gem/passive change, calculates delta, and discards the copy.
-* **Comparison validity rule:** Never present a single DPS delta as a gear upgrade if main skill, gem links, spirit reservations, or combat buffs differ between the character and guide. Withhold the single figure or report separately labeled scenarios (e.g., *with buff disabled* vs. *with buff enabled if sustainable*).
-
----
-
-## 6. MCP Tool Surface (v1)
-
-Small, composable tool set designed to keep model context tight and avoid exposing raw internals:
-
-| Tool | Inputs | Key Outputs | Notable Errors |
-| --- | --- | --- | --- |
-| `poe2_engine_status` | none | `installedVersion`, `latestCompatible`, `activeReady`, `lastSelfTest`, `updateAvailable` | — |
-| `poe2_engine_install` | `version`, `userApproved: boolean` | `installedVersion`, `selfTestPassed`, `rollbackKept` | `ERR_USER_APPROVAL_REQUIRED`, `ERR_ENGINE_HASH_MISMATCH`, `ERR_ENGINE_SELFTEST_FAILED` |
-| `poe2_character_list` | none | `activeCharacterId`, `characters[]` (metadata, shortcut URL, last snapshot age) | — |
-| `poe2_character_register` | `label`, `provider`, `characterPageUrl?`, `expectedClass?`, `league?` | `characterId`, `onboardingSteps` | `ERR_INVALID_URL` |
-| `poe2_character_select` | `characterId` | `activeCharacterId` | `ERR_CHARACTER_NOT_FOUND` |
-| `poe2_character_unlink` | `characterId` | `removed: true`, note that GGG OAuth revocation is separate | `ERR_CHARACTER_NOT_FOUND` |
-| `poe2_open_character_page` | `characterId?` | `opened: boolean`, `url`, `refreshSteps[]` | `ERR_NO_CHARACTER_URL` |
-| `poe2_import_pob_code` | `characterId?`, `mode: "clipboard" \| "file" \| "inline"`, `path?`, `code?` | `status` (`updated`/`unchanged`/`rejected`), `contentHash`, `sourceUpdatedAt`, `localReadAt`, `identityStatus`, `diffSummary`, `missingFields[]`, `guidance` | `ERR_INPUT_TOO_LARGE`, `ERR_INVALID_ENCODING`, `ERR_DECOMPRESSION_LIMIT`, `ERR_WRONG_GAME_OR_CLASS` |
-| `poe2_get_build_summary` | `characterId?`, `sections?` | structured `items`, `skills`, `passives`, `offense`, `defense`, `config`, `freshness`, `missingFields[]` | `ERR_NO_SNAPSHOT`, `ERR_ENGINE_NOT_READY` |
-| `poe2_simulate_change` | `characterId?`, `change` (`item`/`gem`/`passive`), `scenario?` | `baseline`, `after`, `delta`, `assumptions`, `warnings[]` | `ERR_UNALIGNED_CONFIG`, `ERR_ENGINE_NOT_READY` |
-| `poe2_guide_attach` | `characterId?`, `url`, `variant?`, `stage?` | `guideId`, `normalizedMeta`, `availableStages[]`, `missingFields[]` | `ERR_GUIDE_UNSUPPORTED`, `ERR_GUIDE_FETCH_FAILED` |
-| `poe2_guide_read` | `guideId?`, `stage?` | normalized guide stage (`requirements`, `items`, `gems`, `passives`, `assumptions`, `evidenceLinks[]`, `missingFields[]`) | `ERR_STAGE_NOT_FOUND` |
-| `poe2_diagnostics` | none | sanitized report: `stage`, `timings`, `errorCodes`, `versions`, `engineReady` (zero raw payloads/IDs/links) | — |
-
-### Normalized Guide Schema (v1)
-
-Each guide reader (starting with PoB-backed guides + Mobalytics verification target) outputs a common JSON structure:
-
-```json
-{
-  "guideId": "sha256-of-url-and-variant",
-  "source": "pob_link | mobalytics",
-  "patch": "string | unknown",
-  "retrievedAt": "ISO-8601",
-  "readerVersion": "string",
-  "variants": ["string"],
-  "stages": [
-    {
-      "id": "string",
-      "label": "string",
-      "levelRange": "string | unknown",
-      "prerequisites": ["string"],
-      "assumptions": ["string"],
-      "missingFields": ["string"],
-      "evidenceLinks": ["url"]
-    }
-  ]
+export interface EngineActiveFile {
+  schemaVersion: 1;
+  version: string;              // e.g., "v0.28.0"
+  installedAt: string;          // ISO-8601 UTC
+  subsetSha256: string;         // SHA-256 over sorted (relativePath + fileSha256)
+  lastSelfTest: {
+    passed: boolean;
+    ranAt: string;
+    missingNodeCount: number;
+  };
 }
 ```
 
 ---
 
-## 7. Pre-Implementation Verification Gates
+## 5. Headless PoB2 v0.28.0 Runtime, Opt-In Installer & Warm Lua Worker
 
-Per `HANDOFF.md`, execute these four gates before full plugin packaging:
+### 5.1 Verified Baseline & Bundled Engine Manifest
 
-1. **Gate 1 — Real PoE2 PoB Code Validation**
-   * Capture/inspect a real poe.ninja PoE2 PoB code locally (never commit raw code).
-   * Verify XML schema, missing fields (name/account/league/timestamp), and whether main skill, gem links, spirit reservations, and combat config are populated or defaulted.
-   * Verify decompression-bomb rejection, PoE1/corrupt rejection, wrong-character rejection, and unchanged-code detection.
-   * Swap one equipped item in game → refresh on poe.ninja → re-import → confirm diff detection.
-2. **Gate 2 — Headless PoB2 Parity & Tree Coverage**
-   * Investigate the 12 missing node IDs observed in PoB2 v0.28.0.
-   * Compare real allocated-passive PoE2 builds in the reduced headless worker against desktop PoB2 v0.28.0 outputs (items, skills, passives, offense, defense, delta simulation) and record numeric tolerances.
-3. **Gate 3 — Guide End-to-End**
-   * Validate stage extraction, gear transition prerequisites, and config-aligned comparisons against the [Duelist leveling guide](https://mobalytics.gg/poe-2/builds/cyclone-duelist-build-leveling-starter).
-   * Verify no misleading single DPS figure is emitted when buff/skill configs diverge.
-4. **Gate 4 — Dual-Host Windows Packaging**
-   * Test portable MCP/plugin manifests on both Codex and Antigravity.
-   * Verify shared `%LOCALAPPDATA%\poe2-mcp\` locking under concurrent invocations, character switching, expired-session/failure recovery, and rollback on failed engine install.
+* **Upstream tag:** [PathOfBuilding-PoE2 v0.28.0](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/releases/tag/v0.28.0)
+* **Portable ZIP SHA-256:** `c16c5187a75c4ebab14875ec69bd3e67941423b14cc9077f838d424d90a71d60` (`495,745,946` bytes)
+* **Extracted Subset:** `1,298` files totaling `41,636,090` bytes (~41.6 MB; local re-zipped size ~6.18 MB; **no official 6 MB distribution exists**).
+* **Bundled `engine-manifest.json`:** Shipped inside the plugin package (zero hosted backend required for version discovery). Pins:
+  1. The tagged Portable ZIP URL and full-ZIP SHA-256.
+  2. The exact 1,298-entry allowlist (portable Lua files excluding `TreeData/0_*`, which holds legacy/unused tree data, plus `lua51.dll`, `lua-utf8.dll`, `z.dll`, `zlib1.dll`, `manifest.xml`, `LICENSE.md`, `help.txt`) with per-file SHA-256 digests and `subsetSha256`.
+  3. The two separate tagged GitHub raw source files **confirmed absent from the Portable ZIP** in Gate 2 (`hasHeadlessWrapper=0`, `hasSimpleGraphic=0` out of `2,142` entries):
+     * [`src/HeadlessWrapper.lua`](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/blob/v0.28.0/src/HeadlessWrapper.lua): `2,494` bytes, SHA-256 `c23402983ee99e683108f3da7182a67837fd76bf3594ae5cb91906ce691e16ad`
+     * [`src/_SimpleGraphic.def.lua`](https://github.com/PathOfBuildingCommunity/PathOfBuilding-PoE2/blob/v0.28.0/src/_SimpleGraphic.def.lua): `13,495` bytes, SHA-256 `2466cf30b4ebd7633a499374aacba812dc8093c679c6158e47fa8e023e5957fe`
+* **Known baseline anomaly (resolved in Gate 2):** The **12 missing node IDs** (`24665, 63710, 35715, 28429, 26353, 950, 53403, 50198, 10889, 51916, 54579, 16732`) are dangling `connections` references inside upstream `TreeData/1_0/tree.lua` itself (logged by `Classes/PassiveTree.lua`), completely independent of excluding `TreeData/0_*` (`450` entries).
+
+### 5.2 Opt-In Acquisition, HTTP `Range` Partial Extraction & Rollback
+
+* Upstream binaries are **never committed to Git**.
+* `poe2_engine(action="install")` installs the single manifest-pinned compatible version (no LLM-supplied `version` parameter).
+* **Threat boundary:** Passing `userApproved: true` is a UX guardrail only; indirect prompt injection from web content could attempt to set it. Therefore, Codex and Antigravity plugin manifests must declare `poe2_engine(action="install")` as a **side-effecting tool requiring host-level user confirmation**.
+* **Async / Progress Safety:** Acquire `engine.lock`, emit MCP `notifications/progress` updates, and allow `poe2_engine(action="status")` to report active install progress so host tool-call timeouts (30–120s) do not leave broken state. Prune orphaned `*.staging` directories on server startup.
+* **Install Pipeline:**
+  1. **HTTP `Range` Selective ZIP Extraction (with Full-ZIP Fallback):** Fetch the ZIP End-of-Central-Directory + Central Directory (~64 KB) via HTTP `Range` from GitHub Releases, coalesce byte ranges for only the 1,296 ZIP entries (verified in Gate 2: **9 HTTP `Range` requests, `6,365,132` bytes total downloaded vs. `495,745,946` full ZIP = `98.72%` bandwidth saved**), enforce zip-slip path sanitization, and verify every extracted file's SHA-256 against `engine-manifest.json`. If the CDN rejects `Range` requests, fall back automatically to downloading the full ~496 MB ZIP, verifying its full-ZIP SHA-256, and extracting the 1,296 entries.
+  2. **Fetch Wrapper Scripts:** Download `HeadlessWrapper.lua` and `_SimpleGraphic.def.lua` from their pinned tagged URLs and verify their individual SHA-256 digests (`ERR_ENGINE_HASH_MISMATCH`).
+  3. **Staged Self-Test:** Extract into `engine\<version>.staging\`. Run the deterministic smoke test (synthetic Master at Arms: lvl 20/40 life = `278`/`518`; `+50 life` Iron Ring = `568`; Shortsword `10%` → `100%` increased physical damage Charged Slash TotalDPS = `3.657436` → `6.400513` within `1e-5` tolerance) (`ERR_ENGINE_SELFTEST_FAILED`).
+  4. **Atomic Activation & Rollback:** Acquire `state.lock` briefly, rename staging to `engine\<version>\`, and atomically update `engine\active.json`. On any failure, delete staging and preserve prior `engine\active.json`.
+
+### 5.3 Out-of-Process Warm Lua Worker, IPC & Sandboxing
+
+* **Host Executable:** Spawn a dedicated out-of-process Lua 5.1/LuaJIT runner (`luajit.exe` or minimal Win32 `lua-host.exe` loading `lua51.dll`) — **never** load `lua51.dll` in-process inside Node.js so a Lua segfault or OOM cannot crash the MCP server.
+* **IPC Protocol & Lua Bootstrap Contract (Gate 2 verified):** Length-delimited or NDJSON request/response over `stdin`/`stdout` (UTF-8) using a bundled pure-Lua JSON codec. The host must set Win32 `cwd` to `engine\<version>\` and execute the following bootstrap before `dofile("HeadlessWrapper.lua")`:
+  * Set `_G.arg = _G.arg or {}` (required by `Modules/Main.lua:64`; omitting it triggers an Init error).
+  * Prepend `./?.lua;./lua/?.lua;./lua/?/init.lua;` to `package.path` and `./?.dll;` to `package.cpath`.
+  * Stub `io.read = function() return "" end` so `HeadlessWrapper.lua` never blocks on `promptMsg`.
+  * After each `loadBuildFromXML(xml, name)` call, force recalculation via `build.buildFlag = true; runCallback("OnFrame"); build.calcsTab:BuildOutput()`.
+* **Windows Process Isolation & Lua Sandbox:**
+  * Attach the worker to a **Windows Job Object** with `JOB_OBJECT_LIMIT_PROCESS_MEMORY` (512 MB hard cap) and `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (prevents orphan processes if Node exits).
+  * Enforce wall-clock timeouts from Node: `15s` for summary, `30s` for batch simulation (`ERR_WORKER_TIMEOUT`).
+  * In the Lua bootstrap, nil out `os.execute`, `io.popen`, and `package.loadlib` before loading any untrusted XML (verified in Gate 2: calculation outputs remain identical).
+* **Warm Base-Image Worker + Batch Simulation:**
+  * Keep a single idle-TTL worker (5-minute idle timeout) that loads static PoB2 game data once (`~2.06s` cold start measured in Gate 2), and resets only the build context per call (`loadBuildFromXML` on an isolated copy, **`~18.4 ms` warm average** measured in Gate 2).
+  * Automatically recycle the worker after `50` calls, RSS > `384 MB`, or any timeout/error.
+  * *Gate 2 Verification:* Alternating synthetic builds and a real poe.ninja PoB2 build in the same Lua VM showed **zero global-state leakage** (`LEAK_DETECTED = false`).
+* **Dual-Labeled Scenario Output & Mod-Drop Detection:**
+  * Never block a calculable simulation with an unaligned-config error. When main skill, gem links, spirit reservations, or combat buffs diverge from an attached PoB-backed guide, compute and return **both** `currentConfigDelta` (under the player's active config) and `guideAlignedConfigDelta` (under the guide's config, listing unmet buff/spirit prerequisites) in the same response.
+  * Inspect PoB2's parsed mod output during item simulation and populate `unparsedModLines[]` whenever PoB2 silently ignores an unrecognized mod line.
 
 ---
 
-## 8. Open Risks Tracked for Implementation
+## 6. MCP Tool Surface (5 Tools), Contracts & Error Envelope
 
-* **GGG OAuth policy change:** Monitor `https://www.pathofexile.com/developer/docs` periodically. If new OAuth app registration reopens, implement `GggOAuthSource` (`localhost` PKCE) behind the existing `CharacterSource` interface without altering downstream tools.
-* **Engine redistribution licensing:** Before publishing any bundled binary subset, audit `LICENSE.md` and every DLL/data file separately from open-sourcing the plugin code itself.
-* **Headless worker startup cost:** Benchmark cold vs. warm Lua worker invocations during Gate 2 to decide between per-call process vs. pooled idle worker.
+### 6.1 Tool Summary Table
+
+| Tool | Inputs | Key Outputs | Notable Errors |
+| --- | --- | --- | --- |
+| `poe2_character` | `action: "list" \| "register" \| "select" \| "unlink" \| "open_page" \| "set_guide" \| "unlink_guide"`, `characterId?`, `label?`, `provider?`, `characterPageUrl?`, `expectedClass?`, `expectedAscendancy?`, `league?`, `guideUrl?`, `guideVariant?` | `activeCharacterId`, `characters[]` (with `stale`, `activeSnapshot` summary, `guide`), `opened?`, `url?` | `ERR_INVALID_URL`, `ERR_CHARACTER_NOT_FOUND`, `ERR_NO_CHARACTER_URL`, `ERR_NO_ACTIVE_CHARACTER`, `ERR_STATE_LOCK_TIMEOUT` |
+| `poe2_engine` | `action: "status" \| "install" \| "diagnostics"`, `userApproved?: boolean` | `installedVersion`, `latestCompatible`, `activeReady`, `installProgress?`, `lastSelfTest?`, `diagnostics?` | `ERR_USER_APPROVAL_REQUIRED`, `ERR_ENGINE_HASH_MISMATCH`, `ERR_ENGINE_SELFTEST_FAILED`, `ERR_NETWORK_FAILED` |
+| `poe2_import_pob` | `target: "character" \| "guide"`, `characterId?`, `mode?: "clipboard" \| "file" \| "inline"`, `path?`, `code?`, `confirmHash?`, `confirmMismatch?: boolean` | `ImportPobResult` (`status`, `contentHash`, `unchangedReason?`, `sourceUpdatedAt`, `localReadAt`, `identityStatus`, `pendingHash?`, `diffSummary?`, `missingFields[]`) | `ERR_CLIPBOARD_EMPTY`, `ERR_FILE_READ_FAILED`, `ERR_INPUT_TOO_LARGE`, `ERR_INVALID_ENCODING`, `ERR_DECOMPRESSION_LIMIT`, `ERR_INVALID_XML`, `ERR_WRONG_GAME_OR_CLASS` |
+| `poe2_get_build_summary` | `target: "character" \| "guide"`, `characterId?`, `sections?: BuildSection[]` | `BuildSummaryResult` (redacted `items`, `skills`, `passives`, `offense`, `defense`, `config`, `freshness`, `missingFields[]`) | `ERR_NO_ACTIVE_CHARACTER`, `ERR_NO_SNAPSHOT`, `ERR_ENGINE_NOT_READY`, `ERR_WORKER_TIMEOUT` |
+| `poe2_simulate_change` | `characterId?`, `changes: SimChange[]` (max 10), `compareGuide?: boolean` | `results: SimCandidateResult[]` (`currentConfigDelta`, `guideAlignedConfigDelta?`, `unparsedModLines[]`, `warnings[]`) | `ERR_NO_ACTIVE_CHARACTER`, `ERR_NO_SNAPSHOT`, `ERR_ENGINE_NOT_READY`, `ERR_WORKER_TIMEOUT` |
+
+* **`poe2_character(action="unlink")` Semantics:** Deletes `snapshots\<char_id>\` recursively, removes the character entry from `state.json`, and reassigns `activeCharacterId` to the next remaining character or `null`. Never revokes external GGG OAuth grants (the Skill reminds the user).
+* **`poe2_character(action="set_guide")` Boundary:** Stores the `guideUrl` and `guideVariant` on the character record. If the URL is a supported PoB link host (e.g., `pobb.in`) or a local `.build` file, MCP fetches/imports it deterministically with strict SSRF protection (`https://` allowlist, DNS-resolved IP filter blocking loopback/RFC1918/link-local, redirect re-validation, `5 MB` cap, `15s` timeout). For web guides (e.g., Mobalytics), MCP stores `kind: "web_url_only"` and the Skill / Host AI reads and interprets the page.
+
+### 6.2 Concrete Tool I/O Contracts (TypeScript)
+
+```ts
+export type BuildSection = "items" | "skills" | "passives" | "offense" | "defense" | "config";
+
+export interface ImportPobResult {
+  status: "updated" | "unchanged" | "pending_confirmation" | "rejected";
+  characterId: string;
+  contentHash?: string;
+  pendingHash?: string;
+  unchangedReason?: "clipboard_unchanged" | "source_unchanged" | "unknown";
+  sourceUpdatedAt: string | null;
+  localReadAt: string;
+  identityStatus: "export-verified" | "user-confirmed" | "unconfirmed" | "mismatch";
+  stale: boolean;
+  diffSummary?: {
+    levelDelta?: number;
+    changedSlots: string[];
+    gemChangesCount: number;
+    passivePointsDelta?: number;
+  };
+  missingFields: string[];
+}
+
+export interface BuildSummaryResult {
+  target: "character" | "guide";
+  freshness: {
+    sourceUpdatedAt: string | null;
+    localReadAt: string;
+    stale: boolean;
+    identityStatus: "export-verified" | "user-confirmed" | "unconfirmed";
+  };
+  missingFields: string[];
+  items?: Record<string, { name: string; baseType: string; mods: string[] }>;
+  skills?: Array<{ slot: string; activeGem: string; supports: string[]; enabled: boolean }>;
+  passives?: { allocatedCount: number; keystones: string[]; ascendancyNodes: string[] };
+  offense?: { mainSkill: string; totalDps: number; hitDps?: number; critChance?: number };
+  defense?: { life: number; energyShield: number; evasion?: number; armour?: number; resistances: Record<string, number> };
+  config?: { enemyLevel?: number; activeBuffs: string[]; spiritUsed?: number; spiritMax?: number };
+}
+
+export type SimChange =
+  | {
+      kind: "item_swap";
+      candidateId: string;
+      slot: string;
+      source: { guideItemId: string } | { rawItemText: string };
+    }
+  | {
+      // Passive/gem mutations gated behind Gate 2 parity verification
+      kind: "passive_delta";
+      candidateId: string;
+      addNodeIds?: number[];
+      removeNodeIds?: number[];
+    };
+
+export interface DeltaMetrics {
+  lifeDelta: number;
+  energyShieldDelta: number;
+  totalDpsDelta: number;
+  totalDpsPercent: number;
+  resistanceDeltas: Record<string, number>;
+}
+
+export interface SimCandidateResult {
+  candidateId: string;
+  error?: string;
+  currentConfigDelta?: DeltaMetrics;
+  guideAlignedConfigDelta?: {
+    delta: DeltaMetrics;
+    unmetPrerequisites: string[];
+  };
+  assumptions: string[];
+  unparsedModLines: string[];
+  warnings: string[];
+}
+```
+
+### 6.3 Standard Error Envelope & Error Code Catalog
+
+All tool errors return MCP `isError: true` with a structured JSON payload (never raw payloads, file contents, or unredacted URLs):
+
+```ts
+export interface McpErrorEnvelope {
+  errorCode: string;
+  message: string;
+  retryable: boolean;
+  stale?: boolean;
+  guidanceKey?: string;
+}
+```
+
+* **State & Concurrency:** `ERR_STATE_LOCK_TIMEOUT`, `ERR_UNSUPPORTED_STATE_VERSION`, `ERR_CHARACTER_NOT_FOUND`, `ERR_NO_ACTIVE_CHARACTER`, `ERR_NO_CHARACTER_URL`, `ERR_NO_SNAPSHOT`.
+* **Input & Validation:** `ERR_INVALID_URL`, `ERR_CLIPBOARD_EMPTY`, `ERR_FILE_READ_FAILED`, `ERR_INPUT_TOO_LARGE`, `ERR_INVALID_ENCODING`, `ERR_DECOMPRESSION_LIMIT`, `ERR_INVALID_XML`, `ERR_WRONG_GAME_OR_CLASS`.
+* **Engine & Worker:** `ERR_USER_APPROVAL_REQUIRED`, `ERR_ENGINE_NOT_READY`, `ERR_ENGINE_HASH_MISMATCH`, `ERR_ENGINE_SELFTEST_FAILED`, `ERR_WORKER_TIMEOUT`, `ERR_NETWORK_FAILED`.
+* **Guide:** `ERR_GUIDE_UNSUPPORTED`, `ERR_GUIDE_FETCH_FAILED`.
+
+---
+
+## 7. Skill Layer & Dual-Host Windows Packaging (Codex + Antigravity)
+
+### 7.1 Packaging Layout
+
+```text
+poe2-mcp-plugin/
+├── package.json
+├── dist/
+│   ├── server.js                 # Node.js 22 LTS MCP server (stdio)
+│   └── engine-manifest.json      # Pinned PoB2 v0.28.0 URLs + SHA-256 map
+├── lua-host/
+│   └── lua-host.exe              # Out-of-process Win32 runner loading lua51.dll
+├── skills/
+│   └── poe2-advisor/
+│       └── SKILL.md              # Onboarding, refresh, web-guide & localization logic
+└── manifests/
+    ├── codex-plugin.json         # Marks engine install & clipboard read as confirmable
+    └── antigravity-plugin.json   # Marks engine install & clipboard read as confirmable
+```
+
+### 7.2 Skill Responsibilities & End-to-End Orchestration
+
+1. **Onboarding & Kakao Transfer:** Guide Kakao players through [Kakao PoE](https://poe.kakaogames.com/) → **English** → global account check → [poe.ninja](https://poe.ninja/ko/account) OAuth (explaining 90-day indexing, public default, and [GGG revocation](https://www.pathofexile.com/my-account/applications)). Once linked and public, re-login is not required to view or copy from the saved `characterPageUrl`.
+2. **Host Visible Browser Assisted Refresh (Optional):** When the host provides a visible browser tool, the Skill may open the saved `characterPageUrl`, click the PoB copy button once the page is visibly loaded, and invoke `poe2_import_pob(mode="clipboard")`. If any Cloudflare challenge, CAPTCHA, or login prompt appears, the Skill must stop immediately and ask the user to complete it directly in the visible browser—never attempt to bypass or solve it.
+3. **Tier 2 Confirmation Loop:** When `poe2_import_pob` returns `status: "pending_confirmation"`, present the decoded class, ascendancy, level, and `diffSummary` to the user and call `poe2_import_pob(confirmHash=pendingHash)` only after explicit user confirmation.
+4. **Web Guide Interpretation & Stage Matching:** For web-based guides (e.g., Mobalytics), the Skill / Host AI reads the guide page, identifies leveling stages and prerequisites, matches them to the character's `poe2_get_build_summary`, and passes concrete candidate items (or embedded PoB codes) to `poe2_simulate_change`.
+5. **Transparency & Localization:** Present all advice in the user's language (Korean/English), explicitly surface `stale: true`, `missingFields[]`, `sourceUpdatedAt === null` (as unknown), `unparsedModLines[]`, and disclose which structured build fields are sent to the host model.
+
+---
+
+## 8. Pre-Implementation Verification Gates
+
+### 8.1 Gate 1 — Real PoE2 PoB Code Validation
+
+* Capture/inspect a real poe.ninja PoE2 PoB code locally (never commit raw codes).
+* Verify XML schema, PoE2-vs-PoE1 XML discriminator, missing fields (name/account/league/timestamp), and whether main skill, gem links, spirit reservations, and combat config are populated or defaulted.
+* Verify decompression-bomb rejection (4 MB cap), XXE rejection, PoE1/corrupt rejection, Tier 2 `pending_confirmation` flow, and `clipboard_unchanged` vs. `source_unchanged` disambiguation.
+* Swap one equipped item in game → refresh on poe.ninja → re-import → confirm diff detection.
+
+### 8.2 Gate 2 — Headless PoB2 Parity, Tree Coverage & Warm Worker Leak Check
+
+* Investigate the 12 missing node IDs observed in PoB2 v0.28.0.
+* Compare real allocated-passive PoE2 builds in the out-of-process Lua worker against desktop PoB2 v0.28.0 outputs (items, skills, passives, offense, defense, item-swap delta simulation) and record numeric tolerances.
+* Verify zero leaked Lua globals across repeated `loadBuildFromXML` calls in the warm worker (if leaks occur, switch default to per-call process spawn).
+
+### 8.3 Gate 3 — Guide End-to-End (PoB-Backed + Mobalytics via Skill)
+
+* Validate stage extraction, gear transition prerequisites, and dual-labeled scenario comparison against the [Duelist leveling guide](https://mobalytics.gg/poe-2/builds/cyclone-duelist-build-leveling-starter) (Skill reads web stages; MCP handles any embedded PoB links and item-swap simulations).
+* Verify no misleading single DPS figure is emitted when buff/skill configs diverge.
+
+### 8.4 Gate 4 — Dual-Host Windows Packaging & Concurrency
+
+* Test portable Node.js MCP + Skill manifests on both Codex and Antigravity on Windows.
+* Verify shared `%LOCALAPPDATA%\poe2-mcp\` Win32 `LockFileEx` locking under concurrent invocations, character switching, `pending_confirmation` & failure recovery, and rollback on failed engine install.
+
+---
+
+## 9. Open Risks Tracked for Implementation
+
+* **GGG OAuth policy change:** Monitor [GGG developer docs](https://www.pathofexile.com/developer/docs) periodically. If new OAuth app registration reopens, add `poe2_oauth_sync` feeding the same content-addressed snapshot store without altering calculation or Skill layers.
+* **Engine redistribution licensing:** Before publishing any bundled binary subset or `lua-host.exe`, audit `LICENSE.md` and every DLL/data file separately from open-sourcing the plugin code itself.
+* **Warm-worker state isolation:** If Gate 2 reveals global state contamination across `loadBuildFromXML` calls, fall back to per-call Lua worker spawning (already supported by the Job Object runner).
+* **GitHub CDN `Range` support:** If GitHub Releases CDN behavior changes or blocks `Range` requests, `poe2_engine(action="install")` automatically falls back to the full ~496 MB ZIP download.

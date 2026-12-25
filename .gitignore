@@ -1,0 +1,7 @@
+node_modules/
+dist/
+*.xml
+*.pob
+.env
+.env.*
+tmp/

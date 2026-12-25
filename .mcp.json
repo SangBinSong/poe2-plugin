@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "poe2-mcp": {
+      "command": "node",
+      "args": ["dist/src/server.js"],
+      "cwd": ".",
+      "env_vars": [
+        "LOCALAPPDATA",
+        "APPDATA",
+        "USERPROFILE",
+        "PATH",
+        "PATHEXT",
+        "SystemRoot",
+        "WINDIR",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "VOLTA_HOME",
+        "POE2_MCP_HOME"
+      ],
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 180
+    }
+  }
+}
