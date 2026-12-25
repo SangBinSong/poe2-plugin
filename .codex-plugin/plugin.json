@@ -1,0 +1,17 @@
+{
+  "name": "poe2-mcp",
+  "version": "0.1.0",
+  "description": "Windows local MCP server and build advisor for Path of Exile 2",
+  "author": {
+    "name": "SangBinSong"
+  },
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "PoE2 Build Advisor",
+    "shortDescription": "Path of Exile 2 build advisor",
+    "developerName": "SangBinSong",
+    "category": "Entertainment",
+    "capabilities": ["Interactive"]
+  }
+}

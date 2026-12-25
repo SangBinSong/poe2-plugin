@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "name": "poe2-mcp",
+  "displayName": "PoE2 Build Advisor",
+  "version": "0.1.0",
+  "description": "Windows local MCP server and build advisor for Path of Exile 2 (Codex plugin)",
+  "host": "codex",
+  "platforms": ["win32"],
+  "runtime": {
+    "node": ">=22.0.0"
+  },
+  "mcpServers": {
+    "poe2-mcp": {
+      "transport": "stdio",
+      "command": "node",
+      "args": ["dist/src/server.js"],
+      "cwd": ".",
+      "env": {
+        "POE2_MCP_HOME": "${LOCALAPPDATA}\\poe2-mcp"
+      }
+    }
+  },
+  "skills": [
+    {
+      "id": "poe2-advisor",
+      "path": "skills/poe2-advisor/SKILL.md"
+    }
+  ],
+  "tools": {
+    "confirmable": [
+      {
+        "name": "poe2_engine",
+        "when": {
+          "action": "install"
+        },
+        "requiresConfirmation": true,
+        "sideEffect": "network_download_and_local_install",
+        "reason": "Downloads and installs the pinned PoB2 v0.28.0 headless runtime subset into %LOCALAPPDATA%\\poe2-mcp\\engine."
+      },
+      {
+        "name": "poe2_import_pob",
+        "when": {
+          "mode": "clipboard"
+        },
+        "requiresConfirmation": true,
+        "sideEffect": "clipboard_read",
+        "reason": "Reads the Windows clipboard once on explicit user request to import a PoB2 code without exposing raw text to the model."
+      }
+    ]
+  },
+  "privacy": {
+    "localOnly": true,
+    "credentialsStored": false,
+    "stateDir": "%LOCALAPPDATA%\\poe2-mcp"
+  }
+}
