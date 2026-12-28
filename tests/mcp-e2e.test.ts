@@ -519,3 +519,301 @@ test("Gate 3 & 4 live stdio JSON-RPC E2E across all 5 MCP tools", async () => {
     fs.rmSync(tempHome, { recursive: true, force: true });
   }
 });
+
+const WAVE3_CHAR_XML = `<PathOfBuilding2>
+  <Build level="72" targetVersion="0_1" className="Duelist" ascendClassName="None" mainSocketGroup="1" characterName="Wave3Hero" league="Standard"/>
+  <Tree activeSpec="1">
+    <Spec title="Mapping Tree" treeVersion="1_0" nodes="101,102"/>
+    <Spec title="Bossing Tree" treeVersion="1_0" nodes="101,102,301"/>
+  </Tree>
+  <Items activeItemSet="1">
+    <Item id="1">Rarity: RARE
+Mapping Blade
+Shortsword
+Item Level: 75
+Implicits: 0
+80% increased Physical Damage
+    </Item>
+    <Item id="2">Rarity: RARE
+Bossing Blade
+Shortsword
+Item Level: 78
+Implicits: 0
+120% increased Physical Damage
++20 to Strength
+    </Item>
+    <ItemSet id="1" title="Mapping">
+      <Slot name="Weapon 1" itemId="1"/>
+    </ItemSet>
+    <ItemSet id="2" title="Bossing">
+      <Slot name="Weapon 1" itemId="2"/>
+    </ItemSet>
+  </Items>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1" title="Clear">
+      <Skill enabled="true" slot="Weapon 1" mainActiveSkill="1">
+        <Gem nameSpec="Cyclone" level="18" quality="20" enabled="true"/>
+        <Gem nameSpec="Rapid Attacks I" level="18" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" slot="Body Armour" mainActiveSkill="1">
+        <Gem nameSpec="Leap Slam" level="12" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+    <SkillSet id="2" title="Single Target">
+      <Skill enabled="true" slot="Weapon 1" mainActiveSkill="1">
+        <Gem nameSpec="Heavy Strike" level="20" quality="20" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Config activeConfigSet="1">
+    <ConfigSet id="1" title="Default">
+      <Input name="buffOnslaught" boolean="true"/>
+    </ConfigSet>
+  </Config>
+</PathOfBuilding2>`;
+
+const WAVE3_GUIDE_XML = `<PathOfBuilding2>
+  <Build level="90" targetVersion="0_1" className="Duelist" ascendClassName="None" mainSocketGroup="1"/>
+  <Tree activeSpec="1">
+    <Spec title="Endgame" treeVersion="1_0" nodes="101,102,201,202"/>
+  </Tree>
+  <Items activeItemSet="1">
+    <ItemSet id="1" title="Default"/>
+  </Items>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1" title="Default">
+      <Skill enabled="true" slot="Weapon 1" mainActiveSkill="1">
+        <Gem nameSpec="Cyclone" level="20" quality="20" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Config activeConfigSet="1"/>
+</PathOfBuilding2>`;
+
+test("Wave 3 E2E: structured summary, presets, guide passives, stage, working patch, and simulate schemas", async () => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "poe2-mcp-w3-e2e-"));
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_ENTRY],
+    cwd: REPO_ROOT,
+    env: buildStringEnv({ POE2_MCP_HOME: tempHome })
+  });
+  const client = new Client({ name: "poe2-w3-e2e-client", version: "0.1.0" });
+
+  try {
+    await client.connect(transport);
+
+    const reg = parseToolJson(
+      await client.callTool({
+        name: "poe2_character",
+        arguments: {
+          action: "register",
+          label: "Wave3 Duelist",
+          provider: "kakao",
+          expectedClass: "Duelist"
+        }
+      })
+    );
+    const charId = String((reg.character as { id: string }).id);
+
+    const imported = parseToolJson(
+      await client.callTool({
+        name: "poe2_import_pob",
+        arguments: { target: "character", characterId: charId, mode: "inline", code: encodePob(WAVE3_CHAR_XML) }
+      })
+    );
+    assert.equal(imported.status, "updated");
+
+    // Structured item metadata and presets listing
+    const itemSummary = parseToolJson(
+      await client.callTool({
+        name: "poe2_get_build_summary",
+        arguments: { target: "character", sections: ["items"] }
+      })
+    );
+    const weapon1 = (itemSummary.items as Record<string, { itemId?: string; rarity?: string; mods?: string[]; name?: string }>)["Weapon 1"];
+    assert.equal(weapon1?.itemId, "1");
+    assert.equal(weapon1?.rarity, "RARE");
+    assert.deepEqual(weapon1?.mods, ["80% increased Physical Damage"]);
+    assert.deepEqual(itemSummary.presets, {
+      itemSets: [
+        { id: "1", title: "Mapping" },
+        { id: "2", title: "Bossing" }
+      ],
+      skillSets: [
+        { id: "1", title: "Clear" },
+        { id: "2", title: "Single Target" }
+      ],
+      specs: [
+        { index: 1, title: "Mapping Tree", treeVersion: "1_0" },
+        { index: 2, title: "Bossing Tree", treeVersion: "1_0" }
+      ]
+    });
+
+    // Skills metadata: activeGemLevel and isMainSkill
+    const skillSummary = parseToolJson(
+      await client.callTool({
+        name: "poe2_get_build_summary",
+        arguments: { target: "character", sections: ["skills"] }
+      })
+    );
+    const skills = skillSummary.skills as Array<{ activeGem: string; activeGemLevel?: number; isMainSkill?: boolean }>;
+    assert.equal(skills.length, 2);
+    assert.equal(skills[0]?.activeGem, "Cyclone");
+    assert.equal(skills[0]?.activeGemLevel, 18);
+    assert.equal(skills[0]?.isMainSkill, true);
+    assert.equal(skills[1]?.activeGem, "Leap Slam");
+    assert.equal(skills[1]?.activeGemLevel, 12);
+    assert.equal(skills[1]?.isMainSkill, false);
+
+    // Passives without engine must NOT throw ERR_ENGINE_NOT_READY
+    const passiveSummary = await client.callTool({
+      name: "poe2_get_build_summary",
+      arguments: { target: "character", sections: ["passives"] }
+    });
+    assert.notEqual(passiveSummary.isError, true);
+    const passiveJson = parseToolJson(passiveSummary);
+    assert.equal((passiveJson.passives as { allocatedCount: number }).allocatedCount, 2);
+    assert.deepEqual((passiveJson.passives as { allocatedNodeIds: number[] }).allocatedNodeIds, [101, 102]);
+    assert.deepEqual((passiveJson.passives as { keystones: string[] }).keystones, []);
+    assert.deepEqual((passiveJson.passives as { ascendancyNodes: string[] }).ascendancyNodes, []);
+    assert.ok((passiveJson.missingFields as string[]).includes("passive_node_names_require_engine"));
+
+    // Preset selection (itemSetId, skillSetId, specIndex)
+    const presetSummary = parseToolJson(
+      await client.callTool({
+        name: "poe2_get_build_summary",
+        arguments: {
+          target: "character",
+          sections: ["items", "skills", "passives"],
+          itemSetId: "2",
+          skillSetId: "2",
+          specIndex: 2
+        }
+      })
+    );
+    const presetWeapon = (presetSummary.items as Record<string, { itemId?: string; name?: string; rarity?: string; mods?: string[] }>)["Weapon 1"];
+    assert.equal(presetWeapon?.itemId, "2");
+    assert.equal(presetWeapon?.name, "Bossing Blade");
+    assert.equal(presetWeapon?.rarity, "RARE");
+    assert.ok(presetWeapon?.mods?.includes("120% increased Physical Damage"));
+    const presetSkills = presetSummary.skills as Array<{ activeGem: string; activeGemLevel?: number; isMainSkill?: boolean }>;
+    assert.equal(presetSkills[0]?.activeGem, "Heavy Strike");
+    assert.equal(presetSkills[0]?.activeGemLevel, 20);
+    assert.equal(presetSkills[0]?.isMainSkill, true);
+    assert.deepEqual((presetSummary.passives as { allocatedNodeIds: number[] }).allocatedNodeIds, [101, 102, 301]);
+
+    // Attach guide + import guide PoB, then compareGuidePassives
+    await client.callTool({
+      name: "poe2_character",
+      arguments: {
+        action: "set_guide",
+        characterId: charId,
+        guideUrl: "https://mobalytics.gg/poe-2/builds/wave3-duelist"
+      }
+    });
+    const guideImported = parseToolJson(
+      await client.callTool({
+        name: "poe2_import_pob",
+        arguments: { target: "guide", characterId: charId, mode: "inline", code: encodePob(WAVE3_GUIDE_XML) }
+      })
+    );
+    assert.equal(guideImported.status, "updated");
+
+    const comparePassives = parseToolJson(
+      await client.callTool({
+        name: "poe2_get_build_summary",
+        arguments: { target: "character", sections: ["passives"], compareGuidePassives: true }
+      })
+    );
+    assert.deepEqual(
+      (comparePassives.passives as { missingFromGuideNodeIds: number[] }).missingFromGuideNodeIds,
+      [201, 202]
+    );
+
+    // set_guide_stage persists lastConfirmedStage
+    const setStageRes = parseToolJson(
+      await client.callTool({
+        name: "poe2_character",
+        arguments: { action: "set_guide_stage", characterId: charId, stage: "Early Maps" }
+      })
+    );
+    assert.equal((setStageRes.guide as { lastConfirmedStage?: string }).lastConfirmedStage, "Early Maps");
+
+    const listAfterStage = parseToolJson(
+      await client.callTool({ name: "poe2_character", arguments: { action: "list" } })
+    );
+    const persistedChar = (
+      listAfterStage.characters as Array<{ id: string; guide?: { lastConfirmedStage?: string } }>
+    ).find((c) => c.id === charId);
+    assert.equal(persistedChar?.guide?.lastConfirmedStage, "Early Maps");
+
+    // clear_working_patch returns { cleared: true, characterId }
+    const clearPatchRes = parseToolJson(
+      await client.callTool({
+        name: "poe2_character",
+        arguments: { action: "clear_working_patch", characterId: charId }
+      })
+    );
+    assert.equal(clearPatchRes.cleared, true);
+    assert.equal(clearPatchRes.characterId, charId);
+
+    // poe2_simulate_change Zod schema accepts skill_change, config_change, composite, and clipboard source
+    const simSchemaCheck = await client.callTool({
+      name: "poe2_simulate_change",
+      arguments: {
+        characterId: charId,
+        useWorkingPatch: true,
+        applyAsWorkingPatch: false,
+        changes: [
+          {
+            kind: "skill_change",
+            candidateId: "add_support",
+            socketGroupIndex: 1,
+            setMainSocketGroup: 1,
+            addSupports: [{ nameSpec: "Brutality I", level: 20, quality: 0 }],
+            removeSupports: ["Rapid Attacks I"],
+            replaceGem: { from: "Cyclone", to: "Leap Slam", level: 18, quality: 10 }
+          },
+          {
+            kind: "config_change",
+            candidateId: "toggle_buff",
+            inputs: [
+              { name: "buffOnslaught", boolean: false },
+              { name: "enemyLevel", number: 82 },
+              { name: "enemyIsBoss", string: "Pinnacle" }
+            ]
+          },
+          {
+            kind: "item_swap",
+            candidateId: "clip_swap",
+            slot: "Ring 1",
+            source: { clipboard: true }
+          },
+          {
+            kind: "composite",
+            candidateId: "combo_change",
+            steps: [
+              {
+                kind: "item_swap",
+                candidateId: "combo_item",
+                slot: "Ring 2",
+                source: { clipboard: true }
+              },
+              {
+                kind: "config_change",
+                candidateId: "combo_cfg",
+                inputs: [{ name: "buffOnslaught", boolean: true }]
+              }
+            ]
+          }
+        ]
+      }
+    });
+    assert.equal(simSchemaCheck.isError, true);
+    assert.equal(parseToolJson(simSchemaCheck).errorCode, "ERR_ENGINE_NOT_READY");
+  } finally {
+    await client.close();
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});

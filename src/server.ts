@@ -7,7 +7,13 @@ import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js"
 import { z } from "zod";
 import { cleanupStaleStaging, type EngineInstallMeta, installEngine } from "./engine-installer.js";
 import { ENGINE_MANIFEST_V0_28_0 } from "./engine-manifest.js";
-import { BATCH_SIM_TIMEOUT_MS, getCalculatedSummary, simulateBatchChanges, WarmLuaWorker } from "./lua-worker.js";
+import {
+  applySimChangeToXml,
+  BATCH_SIM_TIMEOUT_MS,
+  getCalculatedSummary,
+  simulateBatchChanges,
+  WarmLuaWorker
+} from "./lua-worker.js";
 import {
   computeInMemoryDiff,
   decodePobCode,
@@ -17,10 +23,12 @@ import {
 } from "./pob-codec.js";
 import { LocalStateStore, validatePoeNinjaUrl } from "./state-store.js";
 import {
+  AtomicSimChange,
   BuildSummaryResult,
   ImportPobResult,
   McpErrorEnvelope,
   Poe2McpError,
+  SimChange,
   SnapshotMeta
 } from "./types.js";
 
@@ -55,6 +63,64 @@ function getReadyEngineDir(): string {
     });
   }
   return dir;
+}
+
+function tryGetReadyEngineDir(): string | null {
+  try {
+    return getReadyEngineDir();
+  } catch {
+    return null;
+  }
+}
+
+const KNOWN_COMPATIBLE_TREE_VERSIONS = new Set(["1_0", "0_1", "0_2"]);
+
+function checkTreeVersionWarning(treeVersion?: string): string | undefined {
+  if (!treeVersion || KNOWN_COMPATIBLE_TREE_VERSIONS.has(treeVersion)) {
+    return undefined;
+  }
+  return `Build treeVersion "${treeVersion}" may not be compatible with installed PoB2 engine ${ENGINE_MANIFEST_V0_28_0.version}.`;
+}
+
+async function resolveClipboardChanges(changes: SimChange[]): Promise<SimChange[]> {
+  const needsClipboard = changes.some((c) => {
+    if (c.kind === "item_swap") {
+      return "clipboard" in c.source && c.source.clipboard === true;
+    }
+    if (c.kind === "composite") {
+      return c.steps.some(
+        (step) => step.kind === "item_swap" && "clipboard" in step.source && step.source.clipboard === true
+      );
+    }
+    return false;
+  });
+
+  if (!needsClipboard) {
+    return changes;
+  }
+
+  const clipText = await readWindowsClipboardOnce();
+  if (!clipText.trim()) {
+    throw new Poe2McpError({
+      errorCode: "ERR_CLIPBOARD_EMPTY",
+      message: "Clipboard is empty.",
+      retryable: true
+    });
+  }
+
+  const resolveAtomic = (change: AtomicSimChange): AtomicSimChange => {
+    if (change.kind === "item_swap" && "clipboard" in change.source && change.source.clipboard === true) {
+      return { ...change, source: { rawItemText: clipText } };
+    }
+    return change;
+  };
+
+  return changes.map((change): SimChange => {
+    if (change.kind === "composite") {
+      return { ...change, steps: change.steps.map(resolveAtomic) };
+    }
+    return resolveAtomic(change);
+  });
 }
 
 function formatError(err: unknown) {
@@ -138,7 +204,17 @@ server.tool(
   "poe2_character",
   "Manage PoE2 character slots, poe.ninja shortcuts, and attached build guide URLs.",
   {
-    action: z.enum(["list", "register", "select", "unlink", "open_page", "set_guide", "unlink_guide"]),
+    action: z.enum([
+      "list",
+      "register",
+      "select",
+      "unlink",
+      "open_page",
+      "set_guide",
+      "unlink_guide",
+      "set_guide_stage",
+      "clear_working_patch"
+    ]),
     characterId: z.string().optional(),
     label: z.string().optional(),
     provider: z.enum(["kakao", "ggg", "steam", "unknown"]).optional(),
@@ -147,7 +223,8 @@ server.tool(
     expectedAscendancy: z.string().optional(),
     league: z.string().optional(),
     guideUrl: z.string().optional(),
-    guideVariant: z.string().optional()
+    guideVariant: z.string().optional(),
+    stage: z.string().optional()
   },
   async (args) => {
     try {
@@ -233,6 +310,22 @@ server.tool(
         case "unlink_guide": {
           await store.unlinkGuide(args.characterId);
           return jsonResult({ removed: true });
+        }
+        case "set_guide_stage": {
+          const stage = args.stage?.trim();
+          if (!stage) {
+            throw new Poe2McpError({
+              errorCode: "ERR_INVALID_INPUT",
+              message: "stage is required for set_guide_stage.",
+              retryable: false
+            });
+          }
+          const guide = await store.setGuideStage(args.characterId, stage);
+          return jsonResult({ guide });
+        }
+        case "clear_working_patch": {
+          const char = await store.clearWorkingPatch(args.characterId);
+          return jsonResult({ cleared: true, characterId: char.id });
         }
       }
     } catch (err) {
@@ -566,7 +659,12 @@ server.tool(
   {
     target: z.enum(["character", "guide"]).default("character"),
     characterId: z.string().optional(),
-    sections: z.array(z.enum(["items", "skills", "passives", "offense", "defense", "config"])).optional()
+    sections: z.array(z.enum(["items", "skills", "passives", "offense", "defense", "config"])).optional(),
+    itemSetId: z.string().optional(),
+    skillSetId: z.string().optional(),
+    specIndex: z.number().int().positive().optional(),
+    useWorkingPatch: z.boolean().optional(),
+    compareGuidePassives: z.boolean().optional()
   },
   async (args) => {
     try {
@@ -601,7 +699,7 @@ server.tool(
           stale: false,
           identityStatus: "user-confirmed"
         };
-        missingFields = parsedGuideMeta.missingFields;
+        missingFields = [...parsedGuideMeta.missingFields];
       } else {
         if (!char.activeSnapshot) {
           throw new Poe2McpError({
@@ -610,7 +708,12 @@ server.tool(
             retryable: false
           });
         }
-        xml = store.readSnapshotXml(char.id, char.activeSnapshot.contentHash);
+        const usePatch = args.useWorkingPatch ?? true;
+        xml =
+          usePatch && char.workingPatchXmlHash
+            ? (store.readSnapshotXml(char.id, char.workingPatchXmlHash) ??
+              store.readSnapshotXml(char.id, char.activeSnapshot.contentHash))
+            : store.readSnapshotXml(char.id, char.activeSnapshot.contentHash);
         if (!xml) {
           throw new Poe2McpError({
             errorCode: "ERR_NO_SNAPSHOT",
@@ -624,16 +727,23 @@ server.tool(
           stale: char.stale,
           identityStatus: char.activeSnapshot.identityStatus
         };
-        missingFields = char.activeSnapshot.missingFields;
+        missingFields = [...char.activeSnapshot.missingFields];
       }
 
-      const parsed = parseAndValidatePobXml(xml);
+      const parsed = parseAndValidatePobXml(xml, undefined, {
+        itemSetId: args.itemSetId,
+        skillSetId: args.skillSetId,
+        specIndex: args.specIndex
+      });
       const requested = new Set(args.sections ?? ["items", "skills", "passives", "config"]);
+      const versionWarning = checkTreeVersionWarning(parsed.treeVersion);
 
       const result: BuildSummaryResult = {
         target: args.target,
         freshness,
-        missingFields
+        missingFields,
+        presets: parsed.availablePresets,
+        ...(versionWarning ? { versionWarning } : {})
       };
 
       if (requested.has("items")) result.items = parsed.itemsBySlot;
@@ -641,6 +751,7 @@ server.tool(
       if (requested.has("passives")) {
         result.passives = {
           allocatedCount: parsed.allocatedNodesCount,
+          allocatedNodeIds: parsed.allocatedNodeIds,
           keystones: [],
           ascendancyNodes: []
         };
@@ -651,12 +762,67 @@ server.tool(
           activeBuffs: parsed.configBuffs
         };
       }
-      if (requested.has("offense") || requested.has("defense")) {
+
+      const needsEngine = requested.has("offense") || requested.has("defense");
+      const wantsPassives = requested.has("passives");
+
+      if (needsEngine) {
         const engineDir = getReadyEngineDir();
         const calc = await getCalculatedSummary(luaWorker, engineDir, xml);
         if (requested.has("offense")) result.offense = calc.offense;
         if (requested.has("defense")) result.defense = calc.defense;
+        if (calc.attributes) {
+          result.attributes = calc.attributes;
+        }
+        if (calc.spirit && (calc.spirit.used !== undefined || calc.spirit.max !== undefined)) {
+          result.config = {
+            ...(result.config ?? {
+              ...(parsed.enemyLevel !== undefined ? { enemyLevel: parsed.enemyLevel } : {}),
+              activeBuffs: parsed.configBuffs
+            }),
+            ...(calc.spirit.used !== undefined ? { spiritUsed: calc.spirit.used } : {}),
+            ...(calc.spirit.max !== undefined ? { spiritMax: calc.spirit.max } : {})
+          };
+        }
+        if (wantsPassives && result.passives && calc.passives) {
+          result.passives.keystones = calc.passives.keystones;
+          result.passives.ascendancyNodes = calc.passives.ascendancyNodes;
+          result.passives.notables = calc.passives.notables;
+          result.passives.nodeDetails = calc.passives.nodeDetails;
+        }
+      } else if (wantsPassives) {
+        const engineDir = tryGetReadyEngineDir();
+        if (engineDir) {
+          const calc = await getCalculatedSummary(luaWorker, engineDir, xml);
+          if (result.passives && calc.passives) {
+            result.passives.keystones = calc.passives.keystones;
+            result.passives.ascendancyNodes = calc.passives.ascendancyNodes;
+            result.passives.notables = calc.passives.notables;
+            result.passives.nodeDetails = calc.passives.nodeDetails;
+          }
+        } else if (!result.missingFields.includes("passive_node_names_require_engine")) {
+          result.missingFields.push("passive_node_names_require_engine");
+        }
       }
+
+      if (args.compareGuidePassives && args.target === "character" && char.guide?.snapshotHash) {
+        const guideXml = store.readSnapshotXml(char.id, char.guide.snapshotHash);
+        if (guideXml) {
+          const guideParsed = parseAndValidatePobXml(guideXml);
+          const charNodeSet = new Set(parsed.allocatedNodeIds);
+          const missingFromGuideNodeIds = guideParsed.allocatedNodeIds.filter((id) => !charNodeSet.has(id));
+          if (!result.passives) {
+            result.passives = {
+              allocatedCount: parsed.allocatedNodesCount,
+              allocatedNodeIds: parsed.allocatedNodeIds,
+              keystones: [],
+              ascendancyNodes: []
+            };
+          }
+          result.passives.missingFromGuideNodeIds = missingFromGuideNodeIds;
+        }
+      }
+
       return jsonResult(result);
     } catch (err) {
       return formatError(err);
@@ -664,33 +830,79 @@ server.tool(
   }
 );
 
+const atomicSimChangeSchema = z.union([
+  z.object({
+    kind: z.literal("item_swap"),
+    candidateId: z.string(),
+    slot: z.string(),
+    source: z.union([
+      z.object({ guideItemId: z.string() }),
+      z.object({ rawItemText: z.string() }),
+      z.object({ clipboard: z.literal(true) })
+    ])
+  }),
+  z.object({
+    kind: z.literal("passive_delta"),
+    candidateId: z.string(),
+    addNodeIds: z.array(z.number()).optional(),
+    removeNodeIds: z.array(z.number()).optional()
+  }),
+  z.object({
+    kind: z.literal("skill_change"),
+    candidateId: z.string(),
+    socketGroupIndex: z.number().int().positive().optional(),
+    setMainSocketGroup: z.number().int().positive().optional(),
+    addSupports: z
+      .array(
+        z.object({
+          nameSpec: z.string(),
+          level: z.number().int().positive().optional(),
+          quality: z.number().int().min(0).optional()
+        })
+      )
+      .optional(),
+    removeSupports: z.array(z.string()).optional(),
+    replaceGem: z
+      .object({
+        from: z.string(),
+        to: z.string(),
+        level: z.number().int().positive().optional(),
+        quality: z.number().int().min(0).optional()
+      })
+      .optional()
+  }),
+  z.object({
+    kind: z.literal("config_change"),
+    candidateId: z.string(),
+    inputs: z.array(
+      z.object({
+        name: z.string(),
+        boolean: z.boolean().optional(),
+        number: z.number().optional(),
+        string: z.string().optional()
+      })
+    )
+  })
+]);
+
+const simChangeSchema = z.union([
+  atomicSimChangeSchema,
+  z.object({
+    kind: z.literal("composite"),
+    candidateId: z.string(),
+    steps: z.array(atomicSimChangeSchema).min(1)
+  })
+]);
+
 server.tool(
   "poe2_simulate_change",
   "Run isolated batch delta simulations (max 10 candidates) via the headless PoB2 worker.",
   {
     characterId: z.string().optional(),
-    changes: z
-      .array(
-        z.union([
-          z.object({
-            kind: z.literal("item_swap"),
-            candidateId: z.string(),
-            slot: z.string(),
-            source: z.union([
-              z.object({ guideItemId: z.string() }),
-              z.object({ rawItemText: z.string() })
-            ])
-          }),
-          z.object({
-            kind: z.literal("passive_delta"),
-            candidateId: z.string(),
-            addNodeIds: z.array(z.number()).optional(),
-            removeNodeIds: z.array(z.number()).optional()
-          })
-        ])
-      )
-      .max(10),
-    compareGuide: z.boolean().optional()
+    changes: z.array(simChangeSchema).max(10),
+    compareGuide: z.boolean().optional(),
+    applyAsWorkingPatch: z.boolean().optional(),
+    useWorkingPatch: z.boolean().optional()
   },
   async (args) => {
     try {
@@ -704,8 +916,13 @@ server.tool(
           retryable: false
         });
       }
-      const xml = store.readSnapshotXml(char.id, char.activeSnapshot.contentHash);
-      if (!xml) {
+      const usePatch = args.useWorkingPatch ?? true;
+      const baseXml =
+        usePatch && char.workingPatchXmlHash
+          ? (store.readSnapshotXml(char.id, char.workingPatchXmlHash) ??
+            store.readSnapshotXml(char.id, char.activeSnapshot.contentHash))
+          : store.readSnapshotXml(char.id, char.activeSnapshot.contentHash);
+      if (!baseXml) {
         throw new Poe2McpError({
           errorCode: "ERR_NO_SNAPSHOT",
           message: "Snapshot XML file is missing from local store.",
@@ -716,7 +933,22 @@ server.tool(
         args.compareGuide && char.guide?.snapshotHash
           ? (store.readSnapshotXml(char.id, char.guide.snapshotHash) ?? undefined)
           : undefined;
-      const results = await simulateBatchChanges(luaWorker, engineDir, xml, args.changes, guideXml);
+      const resolvedChanges = await resolveClipboardChanges(args.changes);
+      const results = await simulateBatchChanges(luaWorker, engineDir, baseXml, resolvedChanges, guideXml);
+      if (args.applyAsWorkingPatch) {
+        if (resolvedChanges.length !== 1 || results[0]?.error) {
+          throw new Poe2McpError({
+            errorCode: "ERR_INVALID_INPUT",
+            message: "applyAsWorkingPatch requires exactly 1 successful simulation change.",
+            retryable: false
+          });
+        }
+        const mutatedXml = applySimChangeToXml(baseXml, resolvedChanges[0], guideXml);
+        const patchHash = sha256Hex(mutatedXml);
+        await store.writeImmutableSnapshot(char.id, patchHash, mutatedXml);
+        await store.setWorkingPatch(char.id, patchHash);
+        return jsonResult({ characterId: char.id, results, workingPatchHash: patchHash });
+      }
       return jsonResult({ characterId: char.id, results });
     } catch (err) {
       return formatError(err);
