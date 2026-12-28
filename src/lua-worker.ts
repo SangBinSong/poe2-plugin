@@ -1182,7 +1182,7 @@ function buildCandidateXml(baseXml: string, change: SimChange, guideXml?: string
     let rawItemText: string | null = null;
     if ("rawItemText" in change.source) {
       rawItemText = change.source.rawItemText;
-    } else {
+    } else if ("guideItemId" in change.source) {
       if (!guideXml) {
         throw new Poe2McpError({
           errorCode: "ERR_GUIDE_UNSUPPORTED",
@@ -1198,11 +1198,25 @@ function buildCandidateXml(baseXml: string, change: SimChange, guideXml?: string
           retryable: false
         });
       }
+    } else {
+      throw new Poe2McpError({
+        errorCode: "ERR_INVALID_INPUT",
+        message: "Unsupported item_swap source (clipboard is not yet implemented).",
+        retryable: false
+      });
     }
     return applyItemSwapToXml(baseXml, change.slot, rawItemText);
   }
 
-  return applyPassiveDeltaToXml(baseXml, change.addNodeIds ?? [], change.removeNodeIds ?? []);
+  if (change.kind === "passive_delta") {
+    return applyPassiveDeltaToXml(baseXml, change.addNodeIds ?? [], change.removeNodeIds ?? []);
+  }
+
+  throw new Poe2McpError({
+    errorCode: "ERR_INVALID_INPUT",
+    message: `Unsupported simulation change kind "${change.kind}" (not yet implemented).`,
+    retryable: false
+  });
 }
 
 export async function simulateBatchChanges(

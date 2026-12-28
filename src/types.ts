@@ -36,6 +36,7 @@ export interface CharacterRecord {
   stale: boolean;
   lastRefreshError?: string;
   guide?: GuideRef;
+  workingPatchXmlHash?: string;
 }
 
 export interface StateFile {
@@ -80,6 +81,59 @@ export interface ImportPobResult {
   missingFields: string[];
 }
 
+export interface ParsedItemSummary {
+  name: string;
+  baseType: string;
+  mods: string[];
+  itemId?: string;
+  rarity?: string;
+  itemLevel?: number;
+  quality?: number;
+  sockets?: string;
+  runes?: string[];
+  implicits?: string[];
+}
+
+export interface ParsedSkillSummary {
+  slot: string;
+  activeGem: string;
+  supports: string[];
+  enabled: boolean;
+  activeGemLevel?: number;
+  activeGemQuality?: number;
+  isMainSkill?: boolean;
+  supportDetails?: Array<{ name: string; level?: number; quality?: number; enabled: boolean }>;
+}
+
+export interface PassiveNodeSummary {
+  id: number;
+  name: string;
+  kind: "keystone" | "notable" | "ascendancy" | "jewel" | "small";
+  stats?: string[];
+}
+
+export interface BuildPresetsSummary {
+  itemSets: Array<{ id: string; title: string }>;
+  skillSets: Array<{ id: string; title: string }>;
+  specs: Array<{ index: number; title: string; treeVersion?: string }>;
+}
+
+export interface PresetSelection {
+  itemSetId?: string;
+  skillSetId?: string;
+  specIndex?: number;
+}
+
+export interface CharacterAttributesSummary {
+  str: number;
+  dex: number;
+  int: number;
+  reqStr?: number;
+  reqDex?: number;
+  reqInt?: number;
+  unmetRequirements?: string[];
+}
+
 export interface BuildSummaryResult {
   target: "character" | "guide";
   freshness: {
@@ -89,26 +143,87 @@ export interface BuildSummaryResult {
     identityStatus: IdentityStatus;
   };
   missingFields: string[];
-  items?: Record<string, { name: string; baseType: string; mods: string[] }>;
-  skills?: Array<{ slot: string; activeGem: string; supports: string[]; enabled: boolean }>;
-  passives?: { allocatedCount: number; keystones: string[]; ascendancyNodes: string[] };
-  offense?: { mainSkill: string; totalDps: number; hitDps?: number; critChance?: number };
-  defense?: { life: number; energyShield: number; evasion?: number; armour?: number; resistances: Record<string, number> };
+  items?: Record<string, ParsedItemSummary>;
+  skills?: ParsedSkillSummary[];
+  passives?: {
+    allocatedCount: number;
+    keystones: string[];
+    ascendancyNodes: string[];
+    allocatedNodeIds?: number[];
+    notables?: string[];
+    nodeDetails?: PassiveNodeSummary[];
+    missingFromGuideNodeIds?: number[];
+  };
+  offense?: {
+    mainSkill: string;
+    totalDps: number;
+    hitDps?: number;
+    critChance?: number;
+    attackOrCastSpeed?: number;
+    hitChance?: number;
+    critMultiplier?: number;
+    fullDps?: number;
+    dotDps?: number;
+    manaCost?: number;
+    manaRegen?: number;
+  };
+  defense?: {
+    life: number;
+    energyShield: number;
+    evasion?: number;
+    armour?: number;
+    resistances: Record<string, number>;
+    totalEhp?: number;
+    physMaxHit?: number;
+    fireMaxHit?: number;
+    coldMaxHit?: number;
+    lightningMaxHit?: number;
+    chaosMaxHit?: number;
+    blockChance?: number;
+    lifeRegen?: number;
+    esRegen?: number;
+    movementSpeed?: number;
+  };
   config?: { enemyLevel?: number; activeBuffs: string[]; spiritUsed?: number; spiritMax?: number };
+  attributes?: CharacterAttributesSummary;
+  presets?: BuildPresetsSummary;
+  versionWarning?: string;
 }
 
-export type SimChange =
+export type AtomicSimChange =
   | {
       kind: "item_swap";
       candidateId: string;
       slot: string;
-      source: { guideItemId: string } | { rawItemText: string };
+      source: { guideItemId: string } | { rawItemText: string } | { clipboard: true };
     }
   | {
       kind: "passive_delta";
       candidateId: string;
       addNodeIds?: number[];
       removeNodeIds?: number[];
+    }
+  | {
+      kind: "skill_change";
+      candidateId: string;
+      socketGroupIndex?: number;
+      setMainSocketGroup?: number;
+      addSupports?: Array<{ nameSpec: string; level?: number; quality?: number }>;
+      removeSupports?: string[];
+      replaceGem?: { from: string; to: string; level?: number; quality?: number };
+    }
+  | {
+      kind: "config_change";
+      candidateId: string;
+      inputs: Array<{ name: string; boolean?: boolean; number?: number; string?: string }>;
+    };
+
+export type SimChange =
+  | AtomicSimChange
+  | {
+      kind: "composite";
+      candidateId: string;
+      steps: AtomicSimChange[];
     };
 
 export interface DeltaMetrics {
@@ -117,6 +232,12 @@ export interface DeltaMetrics {
   totalDpsDelta: number;
   totalDpsPercent: number;
   resistanceDeltas: Record<string, number>;
+  totalEhpDelta?: number;
+  physMaxHitDelta?: number;
+  manaCostDelta?: number;
+  spiritUsedDelta?: number;
+  hitChanceDelta?: number;
+  unmetRequirements?: string[];
 }
 
 export interface SimCandidateResult {
