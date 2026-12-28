@@ -5,13 +5,18 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
 import {
+  applyConfigChangeToXml,
   applyItemSwapToXml,
   applyPassiveDeltaToXml,
+  applySimChangeToXml,
+  applySkillChangeToXml,
+  computeDeltaMetrics,
   extractConfigComparison,
   extractGuideItemText,
   getCalculatedSummary,
   simulateBatchChanges,
   WarmLuaWorker,
+  type CalculatedSummary,
   type LuaWorkerRequest,
   type WorkerProcessLike
 } from "../src/lua-worker.js";
@@ -440,6 +445,338 @@ function hasRealEngine(): boolean {
     return false;
   }
 }
+
+test("applyPassiveDeltaToXml mutates only the active Spec when multiple Specs exist", () => {
+  const multiSpecSelfClosing = `<PathOfBuilding2>
+  <Build level="40" targetVersion="0_1" className="Duelist" ascendClassName="None" mainSocketGroup="1"/>
+  <Tree activeSpec="2">
+    <Spec treeVersion="1_0" nodes="1,2,3"/>
+    <Spec treeVersion="1_0" nodes="10,20,30"/>
+    <Spec treeVersion="1_0" nodes="100,200"/>
+  </Tree>
+  <Items activeItemSet="1"><ItemSet id="1"/></Items>
+  <Skills><SkillSet id="1"/></Skills>
+  <Config/>
+</PathOfBuilding2>`;
+
+  const updated = applyPassiveDeltaToXml(multiSpecSelfClosing, [40, 50], [20]);
+  assert.match(updated, /<Spec treeVersion="1_0" nodes="1,2,3"\/>/);
+  assert.match(updated, /<Spec treeVersion="1_0" nodes="10,30,40,50"\/>/);
+  assert.match(updated, /<Spec treeVersion="1_0" nodes="100,200"\/>/);
+
+  const multiSpecOpenClose = `<PathOfBuilding2>
+  <Build level="40" targetVersion="0_1" className="Duelist" ascendClassName="None" mainSocketGroup="1"/>
+  <Tree activeSpec="2">
+    <Spec treeVersion="1_0" nodes="1,2"><URL>u1</URL></Spec>
+    <Spec treeVersion="1_0" nodes="10,20"><URL>u2</URL></Spec>
+  </Tree>
+  <Items activeItemSet="1"><ItemSet id="1"/></Items>
+  <Skills><SkillSet id="1"/></Skills>
+  <Config/>
+</PathOfBuilding2>`;
+
+  const updatedOpenClose = applyPassiveDeltaToXml(multiSpecOpenClose, [30], [10]);
+  assert.match(updatedOpenClose, /<Spec treeVersion="1_0" nodes="1,2"><URL>u1<\/URL><\/Spec>/);
+  assert.match(updatedOpenClose, /<Spec treeVersion="1_0" nodes="20,30"><URL>u2<\/URL><\/Spec>/);
+});
+
+test("applySkillChangeToXml handles setMainSocketGroup, removeSupports, replaceGem, and addSupports", () => {
+  const skillXml = `<PathOfBuilding2>
+  <Build level="40" targetVersion="0_1" className="Duelist" ascendClassName="None" mainSocketGroup="1"/>
+  <Tree activeSpec="1"><Spec treeVersion="1_0" nodes="10"/></Tree>
+  <Items activeItemSet="1"><ItemSet id="1"/></Items>
+  <Skills activeSkillSet="2">
+    <SkillSet id="1">
+      <Skill enabled="true" slot="Body Armour">
+        <Gem nameSpec="Spark" level="10" quality="0" enabled="true"/>
+        <Gem nameSpec="Arcane Tempo" level="10" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+    <SkillSet id="2">
+      <Skill enabled="true" slot="Weapon 1">
+        <Gem nameSpec="Leap Slam" level="10" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" slot="Body Armour">
+        <Gem nameSpec="Charged Slash" level="12" quality="5" enabled="true"/>
+        <Gem nameSpec="Old Support" level="10" quality="0" enabled="true"/>
+        <Gem nameSpec="Melee Physical Damage" level="15" quality="10" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Config/>
+</PathOfBuilding2>`;
+
+  const updated = applySkillChangeToXml(skillXml, {
+    kind: "skill_change",
+    candidateId: "skill_opt",
+    setMainSocketGroup: 2,
+    removeSupports: ["old support"],
+    replaceGem: { from: "melee physical damage", to: "Concentrated Effect", level: 20, quality: 20 },
+    addSupports: [{ nameSpec: "Fast & Furious", level: 19, quality: 10 }]
+  });
+
+  assert.match(updated, /<Build[^>]*mainSocketGroup="2"/);
+  assert.doesNotMatch(updated, /nameSpec="Old Support"/);
+  assert.match(updated, /<Gem nameSpec="Concentrated Effect" level="20" quality="20" enabled="true"\/>/);
+  assert.match(updated, /<Gem nameSpec="Fast &amp; Furious" level="19" quality="10" enabled="true"\/>/);
+  // Inactive SkillSet 1 should remain untouched
+  assert.match(updated, /<Gem nameSpec="Spark" level="10" quality="0" enabled="true"\/>/);
+
+  const explicitGroup = applySkillChangeToXml(skillXml, {
+    kind: "skill_change",
+    candidateId: "skill_group_1",
+    socketGroupIndex: 1,
+    addSupports: [{ nameSpec: "Faster Attacks" }]
+  });
+  assert.match(explicitGroup, /<Gem nameSpec="Leap Slam"[\s\S]*?<Gem nameSpec="Faster Attacks" level="20" quality="0" enabled="true"\/>/);
+});
+
+test("applyConfigChangeToXml upserts inputs on self-closing Config and existing ConfigSet with escaping", () => {
+  const selfClosingConfigXml = `<PathOfBuilding2>
+  <Build level="40" targetVersion="0_1" className="Duelist" ascendClassName="None" mainSocketGroup="1"/>
+  <Tree activeSpec="1"><Spec treeVersion="1_0" nodes="10"/></Tree>
+  <Items activeItemSet="1"><ItemSet id="1"/></Items>
+  <Skills><SkillSet id="1"/></Skills>
+  <Config/>
+</PathOfBuilding2>`;
+
+  const expanded = applyConfigChangeToXml(selfClosingConfigXml, {
+    kind: "config_change",
+    candidateId: "cfg_1",
+    inputs: [
+      { name: "useFrenzyCharges", boolean: true },
+      { name: "enemyLevel", number: 82 },
+      { name: "customLabel", string: 'Boss "A&B" <Tier>' }
+    ]
+  });
+
+  assert.doesNotMatch(expanded, /<Config\/>/);
+  assert.match(expanded, /<Input name="useFrenzyCharges" boolean="true"\/>/);
+  assert.match(expanded, /<Input name="enemyLevel" number="82"\/>/);
+  assert.match(expanded, /<Input name="customLabel" string="Boss &quot;A&amp;B&quot; &lt;Tier&gt;"\/>/);
+
+  const configSetXml = `<PathOfBuilding2>
+  <Build level="40" targetVersion="0_1" className="Duelist" ascendClassName="None" mainSocketGroup="1"/>
+  <Tree activeSpec="1"><Spec treeVersion="1_0" nodes="10"/></Tree>
+  <Items activeItemSet="1"><ItemSet id="1"/></Items>
+  <Skills><SkillSet id="1"/></Skills>
+  <Config activeConfigSet="2">
+    <ConfigSet id="1" title="Default">
+      <Input name="useFrenzyCharges" boolean="false"/>
+    </ConfigSet>
+    <ConfigSet id="2" title="Bossing">
+      <Input name="useFrenzyCharges" boolean="false"/>
+    </ConfigSet>
+  </Config>
+</PathOfBuilding2>`;
+
+  const updatedSet = applyConfigChangeToXml(configSetXml, {
+    kind: "config_change",
+    candidateId: "cfg_set",
+    inputs: [
+      { name: "useFrenzyCharges", boolean: true },
+      { name: "enemyIsBoss", string: "Pinnacle" }
+    ]
+  });
+
+  assert.match(
+    updatedSet,
+    /<ConfigSet id="1" title="Default">\s*<Input name="useFrenzyCharges" boolean="false"\/>\s*<\/ConfigSet>/
+  );
+  assert.match(
+    updatedSet,
+    /<ConfigSet id="2" title="Bossing">[\s\S]*?<Input name="useFrenzyCharges" boolean="true"\/>[\s\S]*?<Input name="enemyIsBoss" string="Pinnacle"\/>[\s\S]*?<\/ConfigSet>/
+  );
+});
+
+test("applySimChangeToXml applies composite changes sequentially and rejects clipboard source", () => {
+  const compositeXml = `<PathOfBuilding2>
+  <Build level="40" targetVersion="0_1" className="Duelist" ascendClassName="None" mainSocketGroup="1"/>
+  <Tree activeSpec="2">
+    <Spec treeVersion="1_0" nodes="1,2"/>
+    <Spec treeVersion="1_0" nodes="10,20"/>
+  </Tree>
+  <Items activeItemSet="1">
+    <Item id="1">Rarity: NORMAL
+Iron Ring
+Implicits: 0
++10 to maximum Life
+    </Item>
+    <ItemSet id="1">
+      <Slot name="Ring 1" itemId="1"/>
+    </ItemSet>
+  </Items>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1">
+      <Skill enabled="true" slot="Body Armour">
+        <Gem nameSpec="Charged Slash" level="10" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Config/>
+</PathOfBuilding2>`;
+
+  const mutated = applySimChangeToXml(
+    compositeXml,
+    {
+      kind: "composite",
+      candidateId: "comp_1",
+      steps: [
+        { kind: "item_swap", candidateId: "s1", slot: "Ring 1", source: { guideItemId: "7" } },
+        { kind: "passive_delta", candidateId: "s2", addNodeIds: [30], removeNodeIds: [10] },
+        { kind: "skill_change", candidateId: "s3", addSupports: [{ nameSpec: "Concentrated Effect", level: 20, quality: 20 }] },
+        { kind: "config_change", candidateId: "s4", inputs: [{ name: "useFrenzyCharges", boolean: true }] }
+      ]
+    },
+    GUIDE_POE2_XML
+  );
+
+  assert.match(mutated, /\+60 to maximum Life/);
+  assert.match(mutated, /<Spec treeVersion="1_0" nodes="1,2"\/>/);
+  assert.match(mutated, /<Spec treeVersion="1_0" nodes="20,30"\/>/);
+  assert.match(mutated, /nameSpec="Concentrated Effect"/);
+  assert.match(mutated, /<Input name="useFrenzyCharges" boolean="true"\/>/);
+
+  assert.throws(
+    () =>
+      applySimChangeToXml(compositeXml, {
+        kind: "item_swap",
+        candidateId: "clip_1",
+        slot: "Ring 1",
+        source: { clipboard: true }
+      }),
+    (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_INVALID_INPUT"
+  );
+});
+
+test("Extended CalculatedSummary normalization and computeDeltaMetrics handle new fields and unmetRequirements", async () => {
+  const worker = new WarmLuaWorker({
+    spawnProcess: () =>
+      new MockWorkerProcess((req, proc) => {
+        if (req.op !== "eval_build") return;
+        proc.emitStdout(
+          `${JSON.stringify({
+            id: req.id,
+            ok: true,
+            result: {
+              offense: {
+                mainSkill: "Charged Slash",
+                totalDps: 1000,
+                hitDps: 900,
+                critChance: 25,
+                attackOrCastSpeed: 2.1,
+                hitChance: 92,
+                critMultiplier: 240,
+                fullDps: 1100,
+                dotDps: 100,
+                manaCost: 42,
+                manaRegen: 35
+              },
+              defense: {
+                life: 1500,
+                energyShield: 300,
+                evasion: 800,
+                armour: 1200,
+                resistances: { fire: 75, cold: 75, lightning: 75, chaos: 10 },
+                totalEhp: 9500,
+                physMaxHit: 4200,
+                fireMaxHit: 12000,
+                coldMaxHit: 12000,
+                lightningMaxHit: 12000,
+                chaosMaxHit: 5000,
+                blockChance: 35,
+                lifeRegen: 80,
+                esRegen: 25,
+                movementSpeed: 120
+              },
+              attributes: {
+                str: 80,
+                dex: 60,
+                int: 50,
+                reqStr: 100,
+                reqDex: 50,
+                reqInt: 40
+              },
+              spirit: {
+                used: 120,
+                max: 100
+              },
+              passives: {
+                keystones: ["Chaos Inoculation"],
+                ascendancyNodes: ["Fatal Flourish"],
+                notables: ["Sharp Edges"],
+                nodeDetails: [{ id: 123, name: "Chaos Inoculation", kind: "keystone", stats: ["Maximum Life becomes 1"] }]
+              },
+              unparsedModLines: []
+            }
+          })}\n`
+        );
+      })
+  });
+
+  try {
+    const candidate = await getCalculatedSummary(worker, "C:\\mock\\engine", BASE_POE2_XML);
+    assert.equal(candidate.offense.attackOrCastSpeed, 2.1);
+    assert.equal(candidate.offense.hitChance, 92);
+    assert.equal(candidate.offense.critMultiplier, 240);
+    assert.equal(candidate.offense.fullDps, 1100);
+    assert.equal(candidate.offense.dotDps, 100);
+    assert.equal(candidate.offense.manaCost, 42);
+    assert.equal(candidate.offense.manaRegen, 35);
+
+    assert.equal(candidate.defense.totalEhp, 9500);
+    assert.equal(candidate.defense.physMaxHit, 4200);
+    assert.equal(candidate.defense.fireMaxHit, 12000);
+    assert.equal(candidate.defense.coldMaxHit, 12000);
+    assert.equal(candidate.defense.lightningMaxHit, 12000);
+    assert.equal(candidate.defense.chaosMaxHit, 5000);
+    assert.equal(candidate.defense.blockChance, 35);
+    assert.equal(candidate.defense.lifeRegen, 80);
+    assert.equal(candidate.defense.esRegen, 25);
+    assert.equal(candidate.defense.movementSpeed, 120);
+
+    assert.deepEqual(candidate.spirit, { used: 120, max: 100 });
+    assert.deepEqual(candidate.attributes?.unmetRequirements, ["Str 80/100", "Spirit 120/100"]);
+    assert.deepEqual(candidate.passives?.keystones, ["Chaos Inoculation"]);
+    assert.deepEqual(candidate.passives?.ascendancyNodes, ["Fatal Flourish"]);
+    assert.deepEqual(candidate.passives?.notables, ["Sharp Edges"]);
+    assert.equal(candidate.passives?.nodeDetails.length, 1);
+
+    const base: CalculatedSummary = {
+      offense: {
+        mainSkill: "Charged Slash",
+        totalDps: 800,
+        hitChance: 88,
+        manaCost: 30
+      },
+      defense: {
+        life: 1400,
+        energyShield: 250,
+        resistances: { fire: 60, cold: 75, lightning: 75, chaos: 0 },
+        totalEhp: 8000,
+        physMaxHit: 3500
+      },
+      spirit: { used: 90, max: 100 },
+      unparsedModLines: []
+    };
+
+    const delta = computeDeltaMetrics(base, candidate);
+    assert.equal(delta.lifeDelta, 100);
+    assert.equal(delta.energyShieldDelta, 50);
+    assert.equal(delta.totalDpsDelta, 200);
+    assert.equal(delta.totalDpsPercent, 25);
+    assert.equal(delta.resistanceDeltas.fire, 15);
+    assert.equal(delta.resistanceDeltas.chaos, 10);
+    assert.equal(delta.totalEhpDelta, 1500);
+    assert.equal(delta.physMaxHitDelta, 700);
+    assert.equal(delta.manaCostDelta, 12);
+    assert.equal(delta.spiritUsedDelta, 30);
+    assert.equal(delta.hitChanceDelta, 4);
+    assert.deepEqual(delta.unmetRequirements, ["Str 80/100", "Spirit 120/100"]);
+  } finally {
+    await worker.dispose();
+  }
+});
 
 test("Optional real-engine PoB2 v0.28.0 smoke test", { skip: !hasRealEngine() }, async () => {
   const worker = new WarmLuaWorker();

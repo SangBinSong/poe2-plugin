@@ -2,7 +2,10 @@ import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import type { Readable, Writable } from "node:stream";
 import {
+  AtomicSimChange,
+  CharacterAttributesSummary,
   DeltaMetrics,
+  PassiveNodeSummary,
   Poe2McpError,
   SimCandidateResult,
   SimChange
@@ -18,6 +21,13 @@ export interface CalculatedOffense {
   totalDps: number;
   hitDps?: number;
   critChance?: number;
+  attackOrCastSpeed?: number;
+  hitChance?: number;
+  critMultiplier?: number;
+  fullDps?: number;
+  dotDps?: number;
+  manaCost?: number;
+  manaRegen?: number;
 }
 
 export interface CalculatedDefense {
@@ -26,11 +36,31 @@ export interface CalculatedDefense {
   evasion?: number;
   armour?: number;
   resistances: Record<string, number>;
+  totalEhp?: number;
+  physMaxHit?: number;
+  fireMaxHit?: number;
+  coldMaxHit?: number;
+  lightningMaxHit?: number;
+  chaosMaxHit?: number;
+  blockChance?: number;
+  lifeRegen?: number;
+  esRegen?: number;
+  movementSpeed?: number;
+}
+
+export interface CalculatedPassives {
+  keystones: string[];
+  ascendancyNodes: string[];
+  notables: string[];
+  nodeDetails: PassiveNodeSummary[];
 }
 
 export interface CalculatedSummary {
   offense: CalculatedOffense;
   defense: CalculatedDefense;
+  attributes?: CharacterAttributesSummary;
+  spirit?: { used?: number; max?: number };
+  passives?: CalculatedPassives;
   unparsedModLines: string[];
 }
 
@@ -48,6 +78,13 @@ export interface LuaWorkerResponse {
       totalDps?: number;
       hitDps?: number;
       critChance?: number;
+      attackOrCastSpeed?: number;
+      hitChance?: number;
+      critMultiplier?: number;
+      fullDps?: number;
+      dotDps?: number;
+      manaCost?: number;
+      manaRegen?: number;
     };
     defense?: {
       life?: number;
@@ -55,6 +92,35 @@ export interface LuaWorkerResponse {
       evasion?: number;
       armour?: number;
       resistances?: Record<string, number>;
+      totalEhp?: number;
+      physMaxHit?: number;
+      fireMaxHit?: number;
+      coldMaxHit?: number;
+      lightningMaxHit?: number;
+      chaosMaxHit?: number;
+      blockChance?: number;
+      lifeRegen?: number;
+      esRegen?: number;
+      movementSpeed?: number;
+    };
+    attributes?: {
+      str?: number;
+      dex?: number;
+      int?: number;
+      reqStr?: number;
+      reqDex?: number;
+      reqInt?: number;
+      unmetRequirements?: string[];
+    };
+    spirit?: {
+      used?: number;
+      max?: number;
+    };
+    passives?: {
+      keystones?: string[];
+      ascendancyNodes?: string[];
+      notables?: string[];
+      nodeDetails?: PassiveNodeSummary[];
     };
     unparsedModLines?: string[];
   };
@@ -345,6 +411,67 @@ local function get_main_skill_name()
   return "Default"
 end
 
+local function collect_passives_metadata()
+  local ok, result = pcall(function()
+    local allocNodes = build and build.spec and build.spec.allocNodes
+    if type(allocNodes) ~= "table" then
+      return nil
+    end
+    local keystones = {}
+    local ascendancyNodes = {}
+    local notables = {}
+    local nodeDetails = {}
+    for id, node in pairs(allocNodes) do
+      if type(node) == "table" then
+        local numericId = tonumber(id) or tonumber(node.id)
+        local name = type(node.dn) == "string" and node.dn or (type(node.name) == "string" and node.name or "")
+        local nodeType = node.type
+        local kind = "small"
+        if nodeType == "Keystone" then
+          kind = "keystone"
+          if name ~= "" then keystones[#keystones + 1] = name end
+        elseif (type(node.ascendancyName) == "string" and node.ascendancyName ~= "") or nodeType == "Ascendancy" then
+          kind = "ascendancy"
+          if name ~= "" then ascendancyNodes[#ascendancyNodes + 1] = name end
+        elseif nodeType == "Notable" then
+          kind = "notable"
+          if name ~= "" then notables[#notables + 1] = name end
+        elseif nodeType == "Jewel" or nodeType == "Socket" then
+          kind = "jewel"
+        end
+        if numericId ~= nil then
+          local stats = nil
+          if type(node.sd) == "table" and #node.sd > 0 then
+            stats = {}
+            for _, line in ipairs(node.sd) do
+              if type(line) == "string" and line:match("%S") then
+                stats[#stats + 1] = line
+              end
+            end
+            if #stats == 0 then stats = nil end
+          end
+          nodeDetails[#nodeDetails + 1] = {
+            id = numericId,
+            name = name,
+            kind = kind,
+            stats = stats
+          }
+        end
+      end
+    end
+    return {
+      keystones = keystones,
+      ascendancyNodes = ascendancyNodes,
+      notables = notables,
+      nodeDetails = nodeDetails
+    }
+  end)
+  if not ok then
+    return nil
+  end
+  return result
+end
+
 function _G.__poe2_eval_build(xml, name)
   loadBuildFromXML(xml, name or "Build")
   build.buildFlag = true
@@ -365,7 +492,14 @@ function _G.__poe2_eval_build(xml, name)
       mainSkill = get_main_skill_name(),
       totalDps = bestDps,
       hitDps = num_or(out.TotalDPS, num_or(out.HitDPS, nil)),
-      critChance = num_or(out.CritChance, nil)
+      critChance = num_or(out.CritChance, nil),
+      attackOrCastSpeed = num_or(out.Speed, nil),
+      hitChance = num_or(out.HitChance, nil),
+      critMultiplier = num_or(out.CritMultiplier, nil),
+      fullDps = num_or(out.FullDPS, nil),
+      dotDps = num_or(out.TotalDotDPS, nil),
+      manaCost = num_or(out.ManaCost, nil),
+      manaRegen = num_or(out.ManaRegen, nil)
     },
     defense = {
       life = num_or(out.Life, 0),
@@ -377,8 +511,31 @@ function _G.__poe2_eval_build(xml, name)
         cold = num_or(out.ColdResist, 0),
         lightning = num_or(out.LightningResist, 0),
         chaos = num_or(out.ChaosResist, 0)
-      }
+      },
+      totalEhp = num_or(out.TotalEHP, nil),
+      physMaxHit = num_or(out.PhysicalMaximumHitTaken, nil),
+      fireMaxHit = num_or(out.FireMaximumHitTaken, nil),
+      coldMaxHit = num_or(out.ColdMaximumHitTaken, nil),
+      lightningMaxHit = num_or(out.LightningMaximumHitTaken, nil),
+      chaosMaxHit = num_or(out.ChaosMaximumHitTaken, nil),
+      blockChance = num_or(out.BlockChance, nil),
+      lifeRegen = num_or(out.LifeRegen, nil),
+      esRegen = num_or(out.EnergyShieldRegen, nil),
+      movementSpeed = num_or(out.EffectiveMovementSpeedMod, nil)
     },
+    attributes = {
+      str = num_or(out.Str, 0),
+      dex = num_or(out.Dex, 0),
+      int = num_or(out.Int, 0),
+      reqStr = num_or(out.ReqStr, nil),
+      reqDex = num_or(out.ReqDex, nil),
+      reqInt = num_or(out.ReqInt, nil)
+    },
+    spirit = {
+      used = num_or(out.SpiritUsed, nil),
+      max = num_or(out.Spirit, nil)
+    },
+    passives = collect_passives_metadata(),
     unparsedModLines = collect_unparsed_mods()
   }
   return json_encode(payload)
@@ -882,32 +1039,396 @@ export function applyPassiveDeltaToXml(
   addNodeIds: number[] = [],
   removeNodeIds: number[] = []
 ): string {
-  const specRe = /<Spec\b([^>]*?)\bnodes="([^"]*)"([^>]*?)\/>/i;
-  const specMatch = specRe.exec(canonicalXml);
-  if (!specMatch) {
-    const openSpecRe = /<Spec\b([^>]*?)\bnodes="([^"]*)"([^>]*?)>/i;
-    const openMatch = openSpecRe.exec(canonicalXml);
-    if (!openMatch) {
-      throw new Poe2McpError({
-        errorCode: "ERR_INVALID_XML",
-        message: "Cannot apply passive delta: <Spec nodes=\"...\"> is missing from XML.",
-        retryable: false
-      });
-    }
-    const nextNodes = mutateNodeList(openMatch[2], addNodeIds, removeNodeIds);
-    return (
-      canonicalXml.slice(0, openMatch.index) +
-      `<Spec${openMatch[1]}nodes="${nextNodes}"${openMatch[3]}>` +
-      canonicalXml.slice(openMatch.index + openMatch[0].length)
+  const treeMatch = /<Tree\b[^>]*\bactiveSpec="(\d+)"/i.exec(canonicalXml);
+  const activeSpec = treeMatch ? Math.max(1, Number(treeMatch[1])) : 1;
+
+  interface SpecHit {
+    index: number;
+    length: number;
+    attrs: string;
+    close: string;
+  }
+  const specs: SpecHit[] = [];
+  const specRe = /<Spec\b([^>]*?)(\/?>)/gi;
+  let m: RegExpExecArray | null;
+  while ((m = specRe.exec(canonicalXml)) !== null) {
+    specs.push({
+      index: m.index,
+      length: m[0].length,
+      attrs: m[1] ?? "",
+      close: m[2] ?? "/>"
+    });
+  }
+
+  if (specs.length === 0) {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_XML",
+      message: "Cannot apply passive delta: <Spec> is missing from XML.",
+      retryable: false
+    });
+  }
+
+  const target = specs[activeSpec - 1] ?? specs[0];
+  const nodesAttrRe = /\bnodes="([^"]*)"/i;
+  const nodesMatch = nodesAttrRe.exec(target.attrs);
+  const nextNodes = mutateNodeList(nodesMatch ? nodesMatch[1] : "", addNodeIds, removeNodeIds);
+  const nextAttrs = nodesMatch
+    ? target.attrs.replace(nodesAttrRe, `nodes="${nextNodes}"`)
+    : `${target.attrs} nodes="${nextNodes}"`;
+  const replacement = `<Spec${nextAttrs}${target.close}`;
+
+  return (
+    canonicalXml.slice(0, target.index) +
+    replacement +
+    canonicalXml.slice(target.index + target.length)
+  );
+}
+
+function setOrAddXmlAttr(attrs: string, name: string, value: string): string {
+  const attrRe = new RegExp(`\\b${escapeRegex(name)}="[^"]*"`, "i");
+  const escaped = escapeXmlAttr(value);
+  if (attrRe.test(attrs)) {
+    return attrs.replace(attrRe, `${name}="${escaped}"`);
+  }
+  return `${attrs} ${name}="${escaped}"`;
+}
+
+export function applySkillChangeToXml(
+  canonicalXml: string,
+  change: Extract<AtomicSimChange, { kind: "skill_change" }>
+): string {
+  let workingXml = canonicalXml;
+  const buildMsgMatch = /<Build\b[^>]*\bmainSocketGroup="(\d+)"/i.exec(workingXml);
+  let currentMainSocketGroup = buildMsgMatch ? Math.max(1, Number(buildMsgMatch[1])) : 1;
+
+  if (change.setMainSocketGroup !== undefined) {
+    const nextMain = Math.max(1, Math.floor(change.setMainSocketGroup));
+    currentMainSocketGroup = nextMain;
+    workingXml = workingXml.replace(/<Build\b([^>]*?)(\/?>)/i, (_full, attrs: string, close: string) => {
+      return `<Build${setOrAddXmlAttr(attrs, "mainSocketGroup", String(nextMain))}${close}`;
+    });
+  }
+
+  const hasGemMutations =
+    (change.removeSupports && change.removeSupports.length > 0) ||
+    change.replaceGem !== undefined ||
+    (change.addSupports && change.addSupports.length > 0);
+  if (!hasGemMutations) {
+    return workingXml;
+  }
+
+  const skillsMatch = /<Skills\b([^>]*)>([\s\S]*?)<\/Skills>/i.exec(workingXml);
+  if (!skillsMatch) {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_XML",
+      message: "Cannot apply skill change: <Skills> section is missing from XML.",
+      retryable: false
+    });
+  }
+
+  const skillsAttrs = skillsMatch[1] ?? "";
+  const skillsBody = skillsMatch[2] ?? "";
+  const activeSetMatch = /\bactiveSkillSet="([^"]+)"/i.exec(skillsAttrs);
+  const activeSetId = activeSetMatch ? activeSetMatch[1] : "";
+
+  interface SkillSetHit {
+    index: number;
+    length: number;
+    attrs: string;
+    body: string;
+    selfClosing: boolean;
+    id: string;
+  }
+  const skillSets: SkillSetHit[] = [];
+  const skillSetRe = /<SkillSet\b([^>]*?)(?:\/>|>([\s\S]*?)<\/SkillSet>)/gi;
+  let ssMatch: RegExpExecArray | null;
+  while ((ssMatch = skillSetRe.exec(skillsBody)) !== null) {
+    const idMatch = /\bid="([^"]+)"/i.exec(ssMatch[1] ?? "");
+    skillSets.push({
+      index: ssMatch.index,
+      length: ssMatch[0].length,
+      attrs: ssMatch[1] ?? "",
+      body: ssMatch[2] ?? "",
+      selfClosing: ssMatch[2] === undefined,
+      id: idMatch ? idMatch[1] : ""
+    });
+  }
+
+  const targetSet =
+    skillSets.length > 0
+      ? (skillSets.find((s) => activeSetId && s.id === activeSetId) ?? skillSets[0])
+      : null;
+  const scopeBody = targetSet ? targetSet.body : skillsBody;
+
+  interface SkillHit {
+    index: number;
+    length: number;
+    attrs: string;
+    body: string;
+    selfClosing: boolean;
+  }
+  const skillGroups: SkillHit[] = [];
+  const skillRe = /<Skill\b([^>]*?)(?:\/>|>([\s\S]*?)<\/Skill>)/gi;
+  let skMatch: RegExpExecArray | null;
+  while ((skMatch = skillRe.exec(scopeBody)) !== null) {
+    skillGroups.push({
+      index: skMatch.index,
+      length: skMatch[0].length,
+      attrs: skMatch[1] ?? "",
+      body: skMatch[2] ?? "",
+      selfClosing: skMatch[2] === undefined
+    });
+  }
+
+  const targetIndex = (change.socketGroupIndex ?? currentMainSocketGroup) - 1;
+  const targetSkill = skillGroups[targetIndex];
+  if (!targetSkill) {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_INPUT",
+      message: `Cannot apply skill change: socket group index ${targetIndex + 1} was not found.`,
+      retryable: false
+    });
+  }
+
+  let updatedSkillBody = targetSkill.body;
+
+  if (change.removeSupports && change.removeSupports.length > 0) {
+    const removeSet = new Set(change.removeSupports.map((name) => name.trim().toLowerCase()));
+    updatedSkillBody = updatedSkillBody.replace(
+      /[ \t]*<Gem\b([^>]*?)(?:\/>|>[\s\S]*?<\/Gem>)[ \t]*\r?\n?/gi,
+      (full, gemAttrs: string) => {
+        const nameMatch = /\bnameSpec="([^"]*)"/i.exec(gemAttrs);
+        const name = nameMatch ? nameMatch[1].trim().toLowerCase() : "";
+        return removeSet.has(name) ? "" : full;
+      }
     );
   }
 
-  const nextNodes = mutateNodeList(specMatch[2], addNodeIds, removeNodeIds);
+  if (change.replaceGem) {
+    const fromLower = change.replaceGem.from.trim().toLowerCase();
+    const { to, level, quality } = change.replaceGem;
+    updatedSkillBody = updatedSkillBody.replace(
+      /<Gem\b([^>]*?)(\/>|>([\s\S]*?)<\/Gem>)/gi,
+      (full, gemAttrs: string, close: string) => {
+        const nameMatch = /\bnameSpec="([^"]*)"/i.exec(gemAttrs);
+        const name = nameMatch ? nameMatch[1].trim().toLowerCase() : "";
+        if (name !== fromLower) return full;
+        let nextAttrs = setOrAddXmlAttr(gemAttrs, "nameSpec", to);
+        if (level !== undefined) {
+          nextAttrs = setOrAddXmlAttr(nextAttrs, "level", String(level));
+        }
+        if (quality !== undefined) {
+          nextAttrs = setOrAddXmlAttr(nextAttrs, "quality", String(quality));
+        }
+        return `<Gem${nextAttrs}${close}`;
+      }
+    );
+  }
+
+  if (change.addSupports && change.addSupports.length > 0) {
+    const newGems = change.addSupports
+      .map((gem) => {
+        const level = gem.level ?? 20;
+        const quality = gem.quality ?? 0;
+        return `\n      <Gem nameSpec="${escapeXmlAttr(gem.nameSpec)}" level="${level}" quality="${quality}" enabled="true"/>`;
+      })
+      .join("");
+    updatedSkillBody = `${updatedSkillBody}${newGems}`;
+  }
+
+  const updatedSkillTag =
+    targetSkill.selfClosing && updatedSkillBody.length === 0
+      ? `<Skill${targetSkill.attrs}/>`
+      : `<Skill${targetSkill.attrs}>${updatedSkillBody}</Skill>`;
+
+  const updatedScopeBody =
+    scopeBody.slice(0, targetSkill.index) +
+    updatedSkillTag +
+    scopeBody.slice(targetSkill.index + targetSkill.length);
+
+  let updatedSkillsBody: string;
+  if (targetSet) {
+    const updatedSetTag = `<SkillSet${targetSet.attrs}>${updatedScopeBody}</SkillSet>`;
+    updatedSkillsBody =
+      skillsBody.slice(0, targetSet.index) +
+      updatedSetTag +
+      skillsBody.slice(targetSet.index + targetSet.length);
+  } else {
+    updatedSkillsBody = updatedScopeBody;
+  }
+
+  const updatedSkillsSection = `<Skills${skillsAttrs}>${updatedSkillsBody}</Skills>`;
   return (
-    canonicalXml.slice(0, specMatch.index) +
-    `<Spec${specMatch[1]}nodes="${nextNodes}"${specMatch[3]}/>` +
-    canonicalXml.slice(specMatch.index + specMatch[0].length)
+    workingXml.slice(0, skillsMatch.index) +
+    updatedSkillsSection +
+    workingXml.slice(skillsMatch.index + skillsMatch[0].length)
   );
+}
+
+function buildConfigInputTag(input: {
+  name: string;
+  boolean?: boolean;
+  number?: number;
+  string?: string;
+}): string {
+  const escapedName = escapeXmlAttr(input.name);
+  if (input.boolean !== undefined) {
+    return `<Input name="${escapedName}" boolean="${input.boolean ? "true" : "false"}"/>`;
+  }
+  if (input.number !== undefined) {
+    return `<Input name="${escapedName}" number="${escapeXmlAttr(String(input.number))}"/>`;
+  }
+  return `<Input name="${escapedName}" string="${escapeXmlAttr(input.string ?? "")}"/>`;
+}
+
+export function applyConfigChangeToXml(
+  canonicalXml: string,
+  change: Extract<AtomicSimChange, { kind: "config_change" }>
+): string {
+  if (change.inputs.length === 0) {
+    return canonicalXml;
+  }
+
+  let workingXml = canonicalXml;
+  let configMatch = /<Config\b([^>]*)>([\s\S]*?)<\/Config>/i.exec(workingXml);
+  if (!configMatch) {
+    const selfClosingMatch = /<Config\b([^>]*?)\/>/i.exec(workingXml);
+    if (selfClosingMatch) {
+      const expanded = `<Config${selfClosingMatch[1]}></Config>`;
+      workingXml =
+        workingXml.slice(0, selfClosingMatch.index) +
+        expanded +
+        workingXml.slice(selfClosingMatch.index + selfClosingMatch[0].length);
+    } else if (/<\/PathOfBuilding2>/i.test(workingXml)) {
+      workingXml = workingXml.replace(/<\/PathOfBuilding2>/i, "<Config></Config>\n</PathOfBuilding2>");
+    } else {
+      throw new Poe2McpError({
+        errorCode: "ERR_INVALID_XML",
+        message: "Cannot apply config change: <Config> section is missing from XML.",
+        retryable: false
+      });
+    }
+    configMatch = /<Config\b([^>]*)>([\s\S]*?)<\/Config>/i.exec(workingXml)!;
+  }
+
+  const configAttrs = configMatch[1] ?? "";
+  const configBody = configMatch[2] ?? "";
+  const activeSetMatch = /\bactiveConfigSet="([^"]+)"/i.exec(configAttrs);
+  const activeSetId = activeSetMatch ? activeSetMatch[1] : "";
+
+  interface ConfigSetHit {
+    index: number;
+    length: number;
+    attrs: string;
+    body: string;
+    id: string;
+  }
+  const configSets: ConfigSetHit[] = [];
+  const configSetRe = /<ConfigSet\b([^>]*?)(?:\/>|>([\s\S]*?)<\/ConfigSet>)/gi;
+  let csMatch: RegExpExecArray | null;
+  while ((csMatch = configSetRe.exec(configBody)) !== null) {
+    const idMatch = /\bid="([^"]+)"/i.exec(csMatch[1] ?? "");
+    configSets.push({
+      index: csMatch.index,
+      length: csMatch[0].length,
+      attrs: csMatch[1] ?? "",
+      body: csMatch[2] ?? "",
+      id: idMatch ? idMatch[1] : ""
+    });
+  }
+
+  const targetSet =
+    configSets.length > 0
+      ? (configSets.find((s) => activeSetId && s.id === activeSetId) ?? configSets[0])
+      : null;
+
+  let scopeBody = targetSet ? targetSet.body : configBody;
+  for (const input of change.inputs) {
+    const nextTag = buildConfigInputTag(input);
+    const escapedName = escapeRegex(escapeXmlAttr(input.name));
+    const existingRe = new RegExp(`<Input\\b[^>]*\\bname="${escapedName}"[^>]*\\/>`, "i");
+    if (existingRe.test(scopeBody)) {
+      scopeBody = scopeBody.replace(existingRe, nextTag);
+    } else {
+      scopeBody = `${scopeBody}\n    ${nextTag}`;
+    }
+  }
+
+  let updatedConfigBody: string;
+  if (targetSet) {
+    const updatedSetTag = `<ConfigSet${targetSet.attrs}>${scopeBody}</ConfigSet>`;
+    updatedConfigBody =
+      configBody.slice(0, targetSet.index) +
+      updatedSetTag +
+      configBody.slice(targetSet.index + targetSet.length);
+  } else {
+    updatedConfigBody = scopeBody;
+  }
+
+  const updatedConfigSection = `<Config${configAttrs}>${updatedConfigBody}</Config>`;
+  return (
+    workingXml.slice(0, configMatch.index) +
+    updatedConfigSection +
+    workingXml.slice(configMatch.index + configMatch[0].length)
+  );
+}
+
+export function applySimChangeToXml(baseXml: string, change: SimChange, guideXml?: string): string {
+  if (change.kind === "item_swap") {
+    let rawItemText: string | null = null;
+    if ("rawItemText" in change.source) {
+      rawItemText = change.source.rawItemText;
+    } else if ("guideItemId" in change.source) {
+      if (!guideXml) {
+        throw new Poe2McpError({
+          errorCode: "ERR_GUIDE_UNSUPPORTED",
+          message: `Cannot resolve guideItemId "${change.source.guideItemId}" without an attached PoB-backed guide.`,
+          retryable: false
+        });
+      }
+      rawItemText = extractGuideItemText(guideXml, change.source.guideItemId);
+      if (!rawItemText) {
+        throw new Poe2McpError({
+          errorCode: "ERR_INVALID_INPUT",
+          message: `Guide item "${change.source.guideItemId}" was not found in guide XML.`,
+          retryable: false
+        });
+      }
+    } else {
+      throw new Poe2McpError({
+        errorCode: "ERR_INVALID_INPUT",
+        message: "Clipboard item_swap source must be resolved before calling applySimChangeToXml.",
+        retryable: false
+      });
+    }
+    return applyItemSwapToXml(baseXml, change.slot, rawItemText);
+  }
+
+  if (change.kind === "passive_delta") {
+    return applyPassiveDeltaToXml(baseXml, change.addNodeIds ?? [], change.removeNodeIds ?? []);
+  }
+
+  if (change.kind === "skill_change") {
+    return applySkillChangeToXml(baseXml, change);
+  }
+
+  if (change.kind === "config_change") {
+    return applyConfigChangeToXml(baseXml, change);
+  }
+
+  if (change.kind === "composite") {
+    let currentXml = baseXml;
+    for (const step of change.steps) {
+      currentXml = applySimChangeToXml(currentXml, step, guideXml);
+    }
+    return currentXml;
+  }
+
+  throw new Poe2McpError({
+    errorCode: "ERR_INVALID_INPUT",
+    message: `Unsupported simulation change kind.`,
+    retryable: false
+  });
 }
 
 function mutateNodeList(existingNodesStr: string, addNodeIds: number[], removeNodeIds: number[]): string {
@@ -1103,6 +1624,11 @@ export function extractConfigComparison(
   };
 }
 
+function optionalFiniteNumber(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
+  return value;
+}
+
 export function computeDeltaMetrics(base: CalculatedSummary, candidate: CalculatedSummary): DeltaMetrics {
   const baseDps = base.offense.totalDps;
   const candDps = candidate.offense.totalDps;
@@ -1118,12 +1644,30 @@ export function computeDeltaMetrics(base: CalculatedSummary, candidate: Calculat
     resistanceDeltas[key] = (candidate.defense.resistances[key] ?? 0) - (base.defense.resistances[key] ?? 0);
   }
 
+  const unmetRequirements = candidate.attributes?.unmetRequirements;
+
   return {
     lifeDelta: candidate.defense.life - base.defense.life,
     energyShieldDelta: candidate.defense.energyShield - base.defense.energyShield,
     totalDpsDelta,
     totalDpsPercent,
-    resistanceDeltas
+    resistanceDeltas,
+    ...(base.defense.totalEhp !== undefined || candidate.defense.totalEhp !== undefined
+      ? { totalEhpDelta: (candidate.defense.totalEhp ?? 0) - (base.defense.totalEhp ?? 0) }
+      : {}),
+    ...(base.defense.physMaxHit !== undefined || candidate.defense.physMaxHit !== undefined
+      ? { physMaxHitDelta: (candidate.defense.physMaxHit ?? 0) - (base.defense.physMaxHit ?? 0) }
+      : {}),
+    ...(base.offense.manaCost !== undefined || candidate.offense.manaCost !== undefined
+      ? { manaCostDelta: (candidate.offense.manaCost ?? 0) - (base.offense.manaCost ?? 0) }
+      : {}),
+    ...(base.spirit?.used !== undefined || candidate.spirit?.used !== undefined
+      ? { spiritUsedDelta: (candidate.spirit?.used ?? 0) - (base.spirit?.used ?? 0) }
+      : {}),
+    ...(base.offense.hitChance !== undefined || candidate.offense.hitChance !== undefined
+      ? { hitChanceDelta: (candidate.offense.hitChance ?? 0) - (base.offense.hitChance ?? 0) }
+      : {}),
+    ...(unmetRequirements && unmetRequirements.length > 0 ? { unmetRequirements } : {})
   };
 }
 
@@ -1137,20 +1681,122 @@ function normalizeSummaryResponse(resp: LuaWorkerResponse): CalculatedSummary {
   }
   const off = resp.result.offense ?? {};
   const def = resp.result.defense ?? {};
+  const hitDps = optionalFiniteNumber(off.hitDps);
+  const critChance = optionalFiniteNumber(off.critChance);
+  const attackOrCastSpeed = optionalFiniteNumber(off.attackOrCastSpeed);
+  const hitChance = optionalFiniteNumber(off.hitChance);
+  const critMultiplier = optionalFiniteNumber(off.critMultiplier);
+  const fullDps = optionalFiniteNumber(off.fullDps);
+  const dotDps = optionalFiniteNumber(off.dotDps);
+  const manaCost = optionalFiniteNumber(off.manaCost);
+  const manaRegen = optionalFiniteNumber(off.manaRegen);
+
+  const evasion = optionalFiniteNumber(def.evasion);
+  const armour = optionalFiniteNumber(def.armour);
+  const totalEhp = optionalFiniteNumber(def.totalEhp);
+  const physMaxHit = optionalFiniteNumber(def.physMaxHit);
+  const fireMaxHit = optionalFiniteNumber(def.fireMaxHit);
+  const coldMaxHit = optionalFiniteNumber(def.coldMaxHit);
+  const lightningMaxHit = optionalFiniteNumber(def.lightningMaxHit);
+  const chaosMaxHit = optionalFiniteNumber(def.chaosMaxHit);
+  const blockChance = optionalFiniteNumber(def.blockChance);
+  const lifeRegen = optionalFiniteNumber(def.lifeRegen);
+  const esRegen = optionalFiniteNumber(def.esRegen);
+  const movementSpeed = optionalFiniteNumber(def.movementSpeed);
+
+  const rawSpirit = resp.result.spirit;
+  const spiritUsed = optionalFiniteNumber(rawSpirit?.used);
+  const spiritMax = optionalFiniteNumber(rawSpirit?.max);
+  const spirit =
+    spiritUsed !== undefined || spiritMax !== undefined
+      ? {
+          ...(spiritUsed !== undefined ? { used: spiritUsed } : {}),
+          ...(spiritMax !== undefined ? { max: spiritMax } : {})
+        }
+      : undefined;
+
+  const rawAttrs = resp.result.attributes;
+  const unmetSet = new Set<string>(
+    Array.isArray(rawAttrs?.unmetRequirements) ? rawAttrs.unmetRequirements : []
+  );
+  const str = optionalFiniteNumber(rawAttrs?.str) ?? 0;
+  const dex = optionalFiniteNumber(rawAttrs?.dex) ?? 0;
+  const int = optionalFiniteNumber(rawAttrs?.int) ?? 0;
+  const reqStr = optionalFiniteNumber(rawAttrs?.reqStr);
+  const reqDex = optionalFiniteNumber(rawAttrs?.reqDex);
+  const reqInt = optionalFiniteNumber(rawAttrs?.reqInt);
+
+  if (reqStr !== undefined && reqStr > str) {
+    unmetSet.add(`Str ${str}/${reqStr}`);
+  }
+  if (reqDex !== undefined && reqDex > dex) {
+    unmetSet.add(`Dex ${dex}/${reqDex}`);
+  }
+  if (reqInt !== undefined && reqInt > int) {
+    unmetSet.add(`Int ${int}/${reqInt}`);
+  }
+  if (spiritUsed !== undefined && spiritMax !== undefined && spiritUsed > spiritMax) {
+    unmetSet.add(`Spirit ${spiritUsed}/${spiritMax}`);
+  }
+  const unmetRequirements = Array.from(unmetSet);
+
+  const attributes: CharacterAttributesSummary | undefined =
+    rawAttrs !== undefined || unmetRequirements.length > 0
+      ? {
+          str,
+          dex,
+          int,
+          ...(reqStr !== undefined ? { reqStr } : {}),
+          ...(reqDex !== undefined ? { reqDex } : {}),
+          ...(reqInt !== undefined ? { reqInt } : {}),
+          ...(unmetRequirements.length > 0 ? { unmetRequirements } : {})
+        }
+      : undefined;
+
+  const rawPassives = resp.result.passives;
+  const passives: CalculatedPassives | undefined = rawPassives
+    ? {
+        keystones: Array.isArray(rawPassives.keystones) ? rawPassives.keystones : [],
+        ascendancyNodes: Array.isArray(rawPassives.ascendancyNodes) ? rawPassives.ascendancyNodes : [],
+        notables: Array.isArray(rawPassives.notables) ? rawPassives.notables : [],
+        nodeDetails: Array.isArray(rawPassives.nodeDetails) ? rawPassives.nodeDetails : []
+      }
+    : undefined;
+
   return {
     offense: {
       mainSkill: off.mainSkill ?? "Default",
       totalDps: Number(off.totalDps ?? 0),
-      ...(off.hitDps !== undefined ? { hitDps: Number(off.hitDps) } : {}),
-      ...(off.critChance !== undefined ? { critChance: Number(off.critChance) } : {})
+      ...(hitDps !== undefined ? { hitDps } : {}),
+      ...(critChance !== undefined ? { critChance } : {}),
+      ...(attackOrCastSpeed !== undefined ? { attackOrCastSpeed } : {}),
+      ...(hitChance !== undefined ? { hitChance } : {}),
+      ...(critMultiplier !== undefined ? { critMultiplier } : {}),
+      ...(fullDps !== undefined ? { fullDps } : {}),
+      ...(dotDps !== undefined ? { dotDps } : {}),
+      ...(manaCost !== undefined ? { manaCost } : {}),
+      ...(manaRegen !== undefined ? { manaRegen } : {})
     },
     defense: {
       life: Number(def.life ?? 0),
       energyShield: Number(def.energyShield ?? 0),
-      ...(def.evasion !== undefined ? { evasion: Number(def.evasion) } : {}),
-      ...(def.armour !== undefined ? { armour: Number(def.armour) } : {}),
-      resistances: def.resistances ?? {}
+      ...(evasion !== undefined ? { evasion } : {}),
+      ...(armour !== undefined ? { armour } : {}),
+      resistances: def.resistances ?? {},
+      ...(totalEhp !== undefined ? { totalEhp } : {}),
+      ...(physMaxHit !== undefined ? { physMaxHit } : {}),
+      ...(fireMaxHit !== undefined ? { fireMaxHit } : {}),
+      ...(coldMaxHit !== undefined ? { coldMaxHit } : {}),
+      ...(lightningMaxHit !== undefined ? { lightningMaxHit } : {}),
+      ...(chaosMaxHit !== undefined ? { chaosMaxHit } : {}),
+      ...(blockChance !== undefined ? { blockChance } : {}),
+      ...(lifeRegen !== undefined ? { lifeRegen } : {}),
+      ...(esRegen !== undefined ? { esRegen } : {}),
+      ...(movementSpeed !== undefined ? { movementSpeed } : {})
     },
+    ...(attributes ? { attributes } : {}),
+    ...(spirit ? { spirit } : {}),
+    ...(passives ? { passives } : {}),
     unparsedModLines: Array.isArray(resp.result.unparsedModLines) ? resp.result.unparsedModLines : []
   };
 }
@@ -1175,48 +1821,6 @@ function remainingBudgetMs(deadline: number): number {
     });
   }
   return remaining;
-}
-
-function buildCandidateXml(baseXml: string, change: SimChange, guideXml?: string): string {
-  if (change.kind === "item_swap") {
-    let rawItemText: string | null = null;
-    if ("rawItemText" in change.source) {
-      rawItemText = change.source.rawItemText;
-    } else if ("guideItemId" in change.source) {
-      if (!guideXml) {
-        throw new Poe2McpError({
-          errorCode: "ERR_GUIDE_UNSUPPORTED",
-          message: `Cannot resolve guideItemId "${change.source.guideItemId}" without an attached PoB-backed guide.`,
-          retryable: false
-        });
-      }
-      rawItemText = extractGuideItemText(guideXml, change.source.guideItemId);
-      if (!rawItemText) {
-        throw new Poe2McpError({
-          errorCode: "ERR_INVALID_INPUT",
-          message: `Guide item "${change.source.guideItemId}" was not found in guide XML.`,
-          retryable: false
-        });
-      }
-    } else {
-      throw new Poe2McpError({
-        errorCode: "ERR_INVALID_INPUT",
-        message: "Unsupported item_swap source (clipboard is not yet implemented).",
-        retryable: false
-      });
-    }
-    return applyItemSwapToXml(baseXml, change.slot, rawItemText);
-  }
-
-  if (change.kind === "passive_delta") {
-    return applyPassiveDeltaToXml(baseXml, change.addNodeIds ?? [], change.removeNodeIds ?? []);
-  }
-
-  throw new Poe2McpError({
-    errorCode: "ERR_INVALID_INPUT",
-    message: `Unsupported simulation change kind "${change.kind}" (not yet implemented).`,
-    retryable: false
-  });
 }
 
 export async function simulateBatchChanges(
@@ -1246,7 +1850,7 @@ export async function simulateBatchChanges(
   for (const change of changes) {
     let candidateCurrentXml: string;
     try {
-      candidateCurrentXml = buildCandidateXml(canonicalXml, change, guideXml);
+      candidateCurrentXml = applySimChangeToXml(canonicalXml, change, guideXml);
     } catch (err) {
       results.push({
         candidateId: change.candidateId,
@@ -1287,7 +1891,7 @@ export async function simulateBatchChanges(
 
     let guideAlignedConfigDelta: SimCandidateResult["guideAlignedConfigDelta"];
     if (configComparison?.hasDivergence && guideBaseSummary) {
-      const candidateGuideXml = buildCandidateXml(configComparison.mergedXml, change, guideXml);
+      const candidateGuideXml = applySimChangeToXml(configComparison.mergedXml, change, guideXml);
       let candidateGuideSummary: CalculatedSummary;
       try {
         candidateGuideSummary = await getCalculatedSummary(
