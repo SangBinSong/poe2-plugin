@@ -197,7 +197,7 @@ async function launchBrowserUrl(rawUrl: string): Promise<boolean> {
 
 const server = new McpServer({
   name: "poe2-mcp",
-  version: "0.1.0"
+  version: "0.2.0"
 });
 
 server.tool(
@@ -488,7 +488,7 @@ server.tool(
             stage: "import_pob_guide",
             durationMs: Date.now() - startMs,
             errorCode: code,
-            version: "0.1.0"
+            version: "0.2.0"
           });
           throw err;
         }
@@ -564,7 +564,7 @@ server.tool(
           stage: "import_pob",
           durationMs: Date.now() - startMs,
           errorCode: code,
-          version: "0.1.0"
+          version: "0.2.0"
         });
         throw err;
       }
