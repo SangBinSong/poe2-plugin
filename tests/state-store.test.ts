@@ -235,3 +235,90 @@ test("LocalStateStore setGuide and setGuideSnapshot preserve url and variant whi
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("LocalStateStore setGuideStage validates input and preserves lastConfirmedStage on same-guide setGuide", async () => {
+  const { store, dir } = createTempStore();
+  try {
+    const char = await store.registerCharacter({ label: "Stage Duelist", provider: "kakao" });
+
+    await assert.rejects(
+      () => store.setGuideStage(char.id, "Act 2"),
+      (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_NO_SNAPSHOT"
+    );
+
+    const guideUrl = "https://mobalytics.gg/poe-2/builds/stage-test";
+    await store.setGuide(char.id, guideUrl, "Leveling");
+
+    await assert.rejects(
+      () => store.setGuideStage(char.id, "   "),
+      (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_INVALID_INPUT"
+    );
+
+    const updatedStage = await store.setGuideStage(char.id, "  Act 2 Boss  ");
+    assert.equal(updatedStage.lastConfirmedStage, "Act 2 Boss");
+    assert.equal(store.loadState().characters[0]?.guide?.lastConfirmedStage, "Act 2 Boss");
+
+    const preservedNoSnap = await store.setGuide(char.id, guideUrl, "Leveling");
+    assert.equal(preservedNoSnap.kind, "web_url_only");
+    assert.equal(preservedNoSnap.lastConfirmedStage, "Act 2 Boss");
+
+    await store.setGuideSnapshot(char.id, "guide_hash_stage", "2026-12-25T02:00:00.000Z");
+    const preservedWithSnap = await store.setGuide(char.id, guideUrl, "Leveling");
+    assert.equal(preservedWithSnap.kind, "pob_link");
+    assert.equal(preservedWithSnap.snapshotHash, "guide_hash_stage");
+    assert.equal(preservedWithSnap.lastConfirmedStage, "Act 2 Boss");
+
+    const changedVariant = await store.setGuide(char.id, guideUrl, "Endgame");
+    assert.equal(changedVariant.lastConfirmedStage, undefined);
+
+    await store.setGuideStage(char.id, "Mapping");
+    const changedUrl = await store.setGuide(char.id, "https://mobalytics.gg/poe-2/builds/other", "Endgame");
+    assert.equal(changedUrl.lastConfirmedStage, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LocalStateStore manages workingPatchXmlHash and clears it on commitActiveSnapshot and confirmPendingSnapshot", async () => {
+  const { store, dir } = createTempStore();
+  try {
+    const char = await store.registerCharacter({ label: "Patch Duelist", provider: "kakao" });
+
+    const withPatch = await store.setWorkingPatch(char.id, "patch_hash_1");
+    assert.equal(withPatch.workingPatchXmlHash, "patch_hash_1");
+    assert.equal(store.loadState().characters[0]?.workingPatchXmlHash, "patch_hash_1");
+
+    const cleared = await store.clearWorkingPatch(char.id);
+    assert.equal(cleared.workingPatchXmlHash, undefined);
+    assert.equal(store.loadState().characters[0]?.workingPatchXmlHash, undefined);
+
+    await store.setWorkingPatch(char.id, "patch_hash_2");
+    const meta1: SnapshotMeta = {
+      contentHash: "snap_1",
+      sourceUpdatedAt: null,
+      localReadAt: "2026-12-25T03:00:00.000Z",
+      identityStatus: "user-confirmed",
+      missingFields: [],
+      class: "Duelist",
+      level: 10
+    };
+    await store.commitActiveSnapshot(char.id, meta1);
+    assert.equal(store.loadState().characters[0]?.workingPatchXmlHash, undefined);
+
+    await store.setWorkingPatch(char.id, "patch_hash_3");
+    const meta2: SnapshotMeta = {
+      contentHash: "snap_2",
+      sourceUpdatedAt: null,
+      localReadAt: "2026-12-25T03:05:00.000Z",
+      identityStatus: "unconfirmed",
+      missingFields: [],
+      class: "Duelist",
+      level: 11
+    };
+    await store.stagePendingSnapshot(char.id, meta2);
+    await store.confirmPendingSnapshot(char.id, "snap_2");
+    assert.equal(store.loadState().characters[0]?.workingPatchXmlHash, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

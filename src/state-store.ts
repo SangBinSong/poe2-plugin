@@ -27,9 +27,32 @@ function getLockEndpoint(normalizedLockKey: string): string {
   return path.join(os.tmpdir(), `poe2-mcp-lock-${hash}.sock`);
 }
 
-function tryListenLock(endpoint: string): Promise<net.Server | null> {
+function isStaleUnixSocket(endpoint: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = net.connect(endpoint);
+    let settled = false;
+    const finish = (stale: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.removeListener("connect", onConnect);
+      socket.removeListener("error", onError);
+      socket.destroy();
+      resolve(stale);
+    };
+    const onConnect = () => finish(false);
+    const onError = (err: NodeJS.ErrnoException) => {
+      finish(err.code === "ECONNREFUSED" || err.code === "ENOENT");
+    };
+    socket.once("connect", onConnect);
+    socket.once("error", onError);
+  });
+}
+
+function tryBindLock(endpoint: string): Promise<{ server: net.Server } | { busy: true; code: string }> {
   return new Promise((resolve, reject) => {
-    const server = net.createServer();
+    const server = net.createServer((socket) => {
+      socket.destroy();
+    });
     const onError = (err: NodeJS.ErrnoException) => {
       server.removeListener("listening", onListening);
       try {
@@ -37,8 +60,8 @@ function tryListenLock(endpoint: string): Promise<net.Server | null> {
       } catch {
         // ignore close failure on unsuccessful bind
       }
-      if (err.code === "EADDRINUSE" || err.code === "EACCES") {
-        resolve(null);
+      if (err.code === "EADDRINUSE" || err.code === "EACCES" || err.code === "EEXIST") {
+        resolve({ busy: true, code: err.code });
       } else {
         reject(err);
       }
@@ -48,12 +71,36 @@ function tryListenLock(endpoint: string): Promise<net.Server | null> {
       server.on("error", () => {
         // ignore transient server errors while lock is held
       });
-      resolve(server);
+      resolve({ server });
     };
     server.once("error", onError);
     server.once("listening", onListening);
     server.listen(endpoint);
   });
+}
+
+async function tryListenLock(endpoint: string): Promise<net.Server | null> {
+  const first = await tryBindLock(endpoint);
+  if ("server" in first) {
+    return first.server;
+  }
+  if (process.platform !== "win32" && (first.code === "EADDRINUSE" || first.code === "EEXIST")) {
+    const stale = await isStaleUnixSocket(endpoint);
+    if (stale) {
+      try {
+        fs.unlinkSync(endpoint);
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          return null;
+        }
+      }
+      const retry = await tryBindLock(endpoint);
+      if ("server" in retry) {
+        return retry.server;
+      }
+    }
+  }
+  return null;
 }
 
 async function withOsLock<T>(
@@ -113,6 +160,15 @@ async function withOsLock<T>(
       await new Promise<void>((resolve) => {
         server!.close(() => resolve());
       });
+      if (process.platform !== "win32") {
+        try {
+          fs.unlinkSync(endpoint);
+        } catch (err: unknown) {
+          if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+            // ignore unexpected unlink error during lock release
+          }
+        }
+      }
     }
     releaseQueue();
     if (inProcessQueues.get(normalizedKey) === currentQueue) {
@@ -366,7 +422,10 @@ export class LocalStateStore {
               url: validatedUrl,
               kind: "web_url_only",
               attachedAt: new Date().toISOString(),
-              variant
+              variant,
+              ...(sameGuide && existing.lastConfirmedStage !== undefined
+                ? { lastConfirmedStage: existing.lastConfirmedStage }
+                : {})
             };
       char.guide = guide;
       await this.saveState(state);
@@ -407,6 +466,51 @@ export class LocalStateStore {
     });
   }
 
+  async setGuideStage(characterId: string | undefined, stage: string): Promise<GuideRef> {
+    return this.withStateLock(async () => {
+      const state = this.loadState();
+      const char = this.getActiveOrTargetCharacter(state, characterId);
+      const trimmed = stage.trim();
+      if (!trimmed) {
+        throw new Poe2McpError({
+          errorCode: "ERR_INVALID_INPUT",
+          message: "Guide stage must be a non-empty string.",
+          retryable: false
+        });
+      }
+      if (!char.guide) {
+        throw new Poe2McpError({
+          errorCode: "ERR_NO_SNAPSHOT",
+          message: "No guide is attached to this character.",
+          retryable: false
+        });
+      }
+      char.guide.lastConfirmedStage = trimmed;
+      await this.saveState(state);
+      return char.guide;
+    });
+  }
+
+  async setWorkingPatch(characterId: string | undefined, contentHash: string): Promise<CharacterRecord> {
+    return this.withStateLock(async () => {
+      const state = this.loadState();
+      const char = this.getActiveOrTargetCharacter(state, characterId);
+      char.workingPatchXmlHash = contentHash;
+      await this.saveState(state);
+      return char;
+    });
+  }
+
+  async clearWorkingPatch(characterId?: string): Promise<CharacterRecord> {
+    return this.withStateLock(async () => {
+      const state = this.loadState();
+      const char = this.getActiveOrTargetCharacter(state, characterId);
+      delete char.workingPatchXmlHash;
+      await this.saveState(state);
+      return char;
+    });
+  }
+
   snapshotFilePath(characterId: string, contentHash: string): string {
     return path.join(this.snapshotsDir, characterId, `${contentHash}.xml`);
   }
@@ -439,6 +543,7 @@ export class LocalStateStore {
       const char = this.getActiveOrTargetCharacter(state, characterId);
       char.activeSnapshot = meta;
       delete char.pendingSnapshot;
+      delete char.workingPatchXmlHash;
       char.stale = false;
       delete char.lastRefreshError;
       await this.saveState(state);
@@ -462,6 +567,7 @@ export class LocalStateStore {
       };
       char.activeSnapshot = promoted;
       delete char.pendingSnapshot;
+      delete char.workingPatchXmlHash;
       char.stale = false;
       delete char.lastRefreshError;
       await this.saveState(state);
