@@ -33,7 +33,7 @@ description: >-
      2. After that one-time login, whenever the player swaps gear and asks to refresh: confirm they changed zones (or returned to character select), open `poe.ninja`'s Account / character list page (`https://poe.ninja/poe2/account` or `https://poe.ninja/ko/account`) in the visible browser, click the manual **Refresh** button directly, wait for `Last fetched` to update, and open the updated character page.
      3. **Strict Non-Bypass Rule:** Never attempt to solve, wait out, or bypass Cloudflare challenges, CAPTCHAs, or expired login walls. If any challenge or login prompt appears, stop immediately and ask the player to complete it directly in the visible browser.
      4. **Extracting the PoB2 Code (UI Pitfall):** On the `poe.ninja` character page, the first `"Copy to clipboard"` button under **ACCOUNT** copies the account name, **NOT** the PoB code. Always target the **`IMPORT CODE FOR PATH OF BUILDING`** section's textbox or copy control.
-     5. Prefer `poe2_import_pob(mode="clipboard")` after triggering the **`IMPORT CODE FOR PATH OF BUILDING`** copy control. If clipboard import is impractical, extract the textbox value into a temporary file **outside the Git repository** (e.g., system temp dir), call `poe2_import_pob(mode="file", filePath=...)`, and delete that temporary file immediately afterward. Keep raw PoB codes out of chat/model context; use `mode="inline"` only as an explicit fallback when both clipboard and file import are unavailable.
+     5. Prefer `poe2_import_pob(mode="clipboard")` after triggering the **`IMPORT CODE FOR PATH OF BUILDING`** copy control. If clipboard import is impractical, extract the textbox value into a temporary file **outside the Git repository** (e.g., system temp dir), call `poe2_import_pob(mode="file", path=...)`, and delete that temporary file immediately afterward. Keep raw PoB codes out of chat/model context; use `mode="inline"` only as an explicit fallback when both clipboard and file import are unavailable.
    - **Path B — Default System Browser Fallback (when the player does not log into the host visible browser, or no visible browser tool is available):**
      1. Ask the player to change zones (or return to character select) in-game, then log into `poe.ninja` in their own system browser and click **Refresh** on `https://poe.ninja/poe2/account` (or their character list) until `Last fetched` updates.
      2. Open the saved character page via `poe2_character(action="open_page")` (or let the player open it directly from their character list).
@@ -63,3 +63,55 @@ description: >-
 3. **Dual-Labeled Upgrade Simulation:**
    - Call `poe2_simulate_change(compareGuide=true, changes=[...])` to evaluate item swaps or passive deltas.
    - Whenever main skill, support gems, spirit reservations, or combat buffs diverge between the character and guide, report **both** `currentConfigDelta` and `guideAlignedConfigDelta` alongside `unmetPrerequisites[]` and `unparsedModLines[]`—never present a single misleading DPS figure.
+
+## In-Game Coaching Protocol
+
+### Korean Client `Ctrl+C` Item Translation Rule
+
+- When a Kakao/Korean player pastes Korean in-game item text (`Ctrl+C`), accurately translate it into standard English PoB2 item text format (`Rarity`, `Name`, `BaseType`, `Implicits`, `Mods`, `Runes`/`Sockets`) before passing it as `rawItemText` to `poe2_simulate_change`.
+- For English client `Ctrl+C` items already on the clipboard, prefer `source: { clipboard: true }` to compare directly without pasting raw item text into chat.
+- Always disclose any `unparsedModLines[]` returned by PoB2 so the player knows which lines were excluded from the calculation.
+
+### Survival Diagnosis Checklist (Priority Order)
+
+1. **Elemental resistance caps:** Check `defense.resistances` (`fire`, `cold`, `lightning`) against the 75% cap first.
+2. **Chaos resistance:** Check `defense.resistances.chaos` for lethal poison/chaos spikes.
+3. **Max Hits & EHP:** Inspect `defense.physMaxHit`, `defense.fireMaxHit`, `defense.coldMaxHit`, `defense.lightningMaxHit`, `defense.chaosMaxHit`, and `defense.totalEhp` to pinpoint the weakest damage type.
+4. **Recovery & mitigation:** Review `defense.lifeRegen`, `defense.esRegen`, `defense.blockChance`, `defense.evasion`/`defense.armour`, and `defense.movementSpeed`.
+
+### Offense Diagnosis Checklist (Priority Order)
+
+1. **Accuracy / hit chance:** Check `offense.hitChance` before chasing raw damage increases.
+2. **Weapon base & skill gem scaling:** Inspect the equipped weapon base and active skill gem `activeGemLevel` and `activeGemQuality`.
+3. **Support gem links & main skill selection:** Verify `skills[].supports`, `skills[].supportDetails`, and `skills[].isMainSkill` match the intended main damage link.
+4. **Passive notables & keystones:** Audit `passives.allocatedNodeIds`, `passives.notables`, `passives.keystones`, and `passives.missingFromGuideNodeIds`.
+5. **Combat config buffs & enemy level assumptions:** Check `config.activeBuffs` and `config.enemyLevel` so DPS comparisons reflect realistic encounter settings.
+
+### PoE2-Specific Invariant Checks
+
+- **Spirit cap:** Compare `config.spiritUsed` vs `config.spiritMax` before recommending aura, persistent buff, minion, or meta-skill additions.
+- **Global unique support gem restriction:** PoE2 forbids equipping duplicate support gems across different skills—always inspect `skills[].supports` / `skills[].supportDetails` to avoid suggesting an already-equipped support.
+- **Attribute requirements:** Check `attributes.unmetRequirements` (`str`/`dex`/`int` vs `reqStr`/`reqDex`/`reqInt`) and simulation `unmetRequirements` before finalizing gear or passive swaps.
+- **Empty sockets & Rune / Soul Core opportunities:** Inspect `items[].sockets` and `items[].runes` to spot unfilled sockets or quick resistance/attribute fixes via Runes or Soul Cores.
+
+### Trade / Vendor Item Comparison Table & Weakest-Link Slot Audit
+
+Before recommending purchases or crafts, audit the weakest equipped slots first using:
+- `items[slot].itemLevel` (low item level relative to current zone/tier)
+- Mod count (`items[slot].mods.length`) and missing core stats
+- Resistance gaps (`defense.resistances`) and `attributes.unmetRequirements`
+
+Present candidate comparisons in a clean Markdown table:
+
+| Candidate | DPS % | EHP / Max Hit | Life / ES | Resistances | Attributes / Spirit | Verdict |
+| --- | --- | --- | --- | --- | --- | --- |
+| Current equipped | 0% | Baseline | Baseline | Current caps | Met / Unmet | Keep or replace |
+| Candidate A | +X% / -X% | +Δ / -Δ | +Δ / -Δ | Fire/Cold/Light/Chaos Δ | Str/Dex/Int/Spirit note | Buy / Skip / Conditional |
+
+### Using the Expanded MCP Capabilities
+
+- **Guide presets:** Inspect `presets` (`itemSets`, `skillSets`, `specs`) and query stage-specific setups via `poe2_get_build_summary(target="guide", itemSetId=..., skillSetId=..., specIndex=...)`.
+- **Passive comparison:** Call `poe2_get_build_summary(compareGuidePassives=true)` to inspect `passives.missingFromGuideNodeIds`.
+- **Expanded simulation kinds:** Run `item_swap` (including `source: { clipboard: true }` for direct `Ctrl+C` item comparison), `passive_delta`, `skill_change`, `config_change`, and `composite` (multi-step atomic changes).
+- **Stage tracking:** Persist the player's current leveling/endgame stage via `poe2_character(action="set_guide_stage", stage=...)`.
+- **Working patch:** Track temporary in-game upgrades between `poe.ninja` refreshes with `poe2_simulate_change(applyAsWorkingPatch=true, ...)` and reset with `poe2_character(action="clear_working_patch")`.

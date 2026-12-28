@@ -51,11 +51,11 @@ codex mcp get poe2-mcp
 
 | Tool | Purpose (EN / KO) |
 | --- | --- |
-| `poe2_character` | Manage character slots (`list`, `register`, `select`, `unlink`), open saved `poe.ninja` shortcuts (`open_page`), and attach/unlink build guides (`set_guide`, `unlink_guide`). / 캐릭터 슬롯, `poe.ninja` 바로가기 및 가이드 URL 관리 |
+| `poe2_character` | Manage character slots (`list`, `register`, `select`, `unlink`), open saved `poe.ninja` shortcuts (`open_page`), attach/unlink build guides (`set_guide`, `unlink_guide`), track guide stages (`set_guide_stage`), and clear working patches (`clear_working_patch`). / 캐릭터 슬롯, `poe.ninja` 바로가기, 가이드 URL·진행 단계(`set_guide_stage`) 및 임시 패치 초기화(`clear_working_patch`) 관리 |
 | `poe2_engine` | Inspect headless PoB2 `v0.28.0` runtime `status`, run opt-in `install` (host-confirmable side effect), and read sanitized `diagnostics`. / PoB2 `v0.28.0` 헤드리스 런타임 상태 확인, 옵트인 설치(호스트 확인 필요) 및 정제된 진단 로그 조회 |
 | `poe2_import_pob` | Decode and validate PoB2 codes via `clipboard` (default, host-confirmable), local `file`, or opt-in `inline`, and promote Tier 2 snapshots via `confirmHash`. / 클립보드(기본)·로컬 파일·인라인(옵트인) PoB2 코드 디코딩/검증 및 Tier 2 스냅샷 확정 |
-| `poe2_get_build_summary` | Return structured, PII-redacted build summaries (`items`, `skills`, `passives`, `offense`, `defense`, `config`) with freshness metadata (`sourceUpdatedAt`, `localReadAt`, `stale`). / 개인정보가 제거된 구조화 빌드 요약 및 신선도 메타데이터 반환 |
-| `poe2_simulate_change` | Run isolated batch delta simulations (up to 10 candidates) via the headless PoB2 worker. / 헤드리스 PoB2 워커를 통한 최대 10개 후보의 격리된 배치 변화량 시뮬레이션 |
+| `poe2_get_build_summary` | Return structured, PII-redacted build summaries (`items`, `skills`, `passives`, `offense`, `defense`, `attributes`, `config`, `presets`) with guide presets (`itemSetId`, `skillSetId`, `specIndex`), `compareGuidePassives`, working patch support, and freshness metadata (`sourceUpdatedAt`, `localReadAt`, `stale`). / 개인정보 제거 구조화 빌드 요약(공격·방어·속성·패시브 확장), 가이드 프리셋, 패시브 비교(`compareGuidePassives`), 임시 패치 및 신선도 메타데이터 반환 |
+| `poe2_simulate_change` | Run isolated batch delta simulations (up to 10 candidates) supporting `item_swap` (with `clipboard` source), `passive_delta`, `skill_change`, `config_change`, `composite`, and `applyAsWorkingPatch`. / `item_swap`(클립보드 소스 포함)·`passive_delta`·`skill_change`·`config_change`·`composite` 및 `applyAsWorkingPatch`를 지원하는 최대 10개 후보 격리 배치 시뮬레이션 |
 
 ---
 
