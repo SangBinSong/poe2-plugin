@@ -1,6 +1,76 @@
 export type ProviderKind = "kakao" | "ggg" | "steam" | "unknown";
 export type IdentityStatus = "export-verified" | "user-confirmed" | "unconfirmed";
 export type BuildSection = "items" | "skills" | "passives" | "offense" | "defense" | "config";
+export type BuildSourceKind = "web_guide" | "pob_guide" | "self_made" | "web_recommended";
+export type EvidenceMode = "pob_calculated" | "guide_text_only" | "mixed";
+
+export const PROFILE_TTL_MS = 24 * 60 * 60 * 1000;
+export const PROFILE_RETRY_COOLDOWN_MS = 60 * 60 * 1000;
+
+export interface BuildCoreLogic {
+  summary: string;
+  minLevel?: number;
+  requiredAscendancy?: string;
+  requiredSkills?: string[];
+  requiredKeystones?: string[];
+  requiredUniques?: string[];
+  minSpirit?: number;
+  minAttributes?: {
+    str?: number;
+    dex?: number;
+    int?: number;
+  };
+}
+
+export interface BuildProfileInput {
+  buildName: string;
+  sourceKind: BuildSourceKind;
+  class: string;
+  ascendancy?: string;
+  mainSkill: string;
+  coreLogic: BuildCoreLogic;
+  guideUrl?: string;
+  guideVariant?: string;
+  stage?: string;
+  gamePatch?: string;
+  notes?: string;
+}
+
+export interface BuildProfile extends BuildProfileInput {
+  profileUpdatedAt: string;
+  sourceCheckedAt?: string;
+  lastCheckAttemptAt?: string;
+  lastCheckError?: string;
+}
+
+export interface TransitionTarget {
+  target: BuildProfile;
+  setAt: string;
+  status: "evaluating" | "in_progress";
+  targetGuideSnapshotHash?: string;
+}
+
+export interface InferredSnapshotProfile {
+  class: string;
+  ascendancy?: string;
+  level: number;
+  mainSkill?: string;
+}
+
+export interface BuildContextResult {
+  activeCharacterId: string | null;
+  characterLabel?: string;
+  buildProfile: BuildProfile | null;
+  transitionTarget: TransitionTarget | null;
+  hasSnapshot: boolean;
+  inferredFromSnapshot?: InferredSnapshotProfile;
+  needsProfileSetup: boolean;
+  profileStale: boolean;
+  profileAgeHours: number | null;
+  checkRecentlyFailed: boolean;
+  hasTransitionTarget: boolean;
+  evidenceMode: EvidenceMode;
+}
 
 export interface SnapshotMeta {
   contentHash: string;
@@ -37,10 +107,12 @@ export interface CharacterRecord {
   lastRefreshError?: string;
   guide?: GuideRef;
   workingPatchXmlHash?: string;
+  buildProfile?: BuildProfile;
+  transitionTarget?: TransitionTarget;
 }
 
 export interface StateFile {
-  schemaVersion: 1;
+  schemaVersion: 2;
   activeCharacterId: string | null;
   characters: CharacterRecord[];
 }
@@ -79,6 +151,7 @@ export interface ImportPobResult {
   level?: number;
   diffSummary?: DiffSummary;
   missingFields: string[];
+  profileDriftWarning?: string;
 }
 
 export interface ParsedItemSummary {

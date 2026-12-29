@@ -4,13 +4,23 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {
+  BuildContextResult,
+  BuildCoreLogic,
+  BuildProfile,
+  BuildProfileInput,
+  BuildSourceKind,
   CharacterRecord,
   EngineActiveFile,
+  EvidenceMode,
   GuideRef,
+  InferredSnapshotProfile,
   Poe2McpError,
+  PROFILE_RETRY_COOLDOWN_MS,
+  PROFILE_TTL_MS,
   ProviderKind,
   SnapshotMeta,
-  StateFile
+  StateFile,
+  TransitionTarget
 } from "./types.js";
 import { sha256Hex } from "./pob-codec.js";
 
@@ -263,6 +273,270 @@ export async function atomicWriteFile(targetPath: string, content: string | Buff
   }
 }
 
+const VALID_SOURCE_KINDS = new Set<BuildSourceKind>([
+  "web_guide",
+  "pob_guide",
+  "self_made",
+  "web_recommended"
+]);
+
+function assertBoundedString(value: unknown, field: string, maxLen: number, required: boolean): string | undefined {
+  if (value === undefined || value === null) {
+    if (required) {
+      throw new Poe2McpError({
+        errorCode: "ERR_INVALID_INPUT",
+        message: `${field} is required.`,
+        retryable: false
+      });
+    }
+    return undefined;
+  }
+  if (typeof value !== "string") {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_INPUT",
+      message: `${field} must be a string.`,
+      retryable: false
+    });
+  }
+  const trimmed = value.trim();
+  if (required && !trimmed) {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_INPUT",
+      message: `${field} must be a non-empty string.`,
+      retryable: false
+    });
+  }
+  if (!trimmed) {
+    return undefined;
+  }
+  if (trimmed.length > maxLen) {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_INPUT",
+      message: `${field} exceeds maximum length of ${maxLen} characters.`,
+      retryable: false
+    });
+  }
+  return trimmed;
+}
+
+function assertBoundedStringArray(value: unknown, field: string, maxItems = 20, maxItemLen = 120): string[] | undefined {
+  if (value === undefined || value === null) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_INPUT",
+      message: `${field} must be an array of strings.`,
+      retryable: false
+    });
+  }
+  if (value.length > maxItems) {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_INPUT",
+      message: `${field} exceeds maximum of ${maxItems} items.`,
+      retryable: false
+    });
+  }
+  const result: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const item = assertBoundedString(value[i], `${field}[${i}]`, maxItemLen, true)!;
+    result.push(item);
+  }
+  return result;
+}
+
+function sanitizeCheckError(raw: string | undefined): string {
+  const cleaned = (raw ?? "web_check_failed").replace(/[\r\n\t]+/g, " ").trim();
+  if (!cleaned) return "web_check_failed";
+  return cleaned.length > 240 ? cleaned.slice(0, 240) : cleaned;
+}
+
+export function validateBuildProfileInput(input: BuildProfileInput): BuildProfileInput {
+  if (!input || typeof input !== "object") {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_INPUT",
+      message: "Build profile input must be an object.",
+      retryable: false
+    });
+  }
+  if (!VALID_SOURCE_KINDS.has(input.sourceKind)) {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_INPUT",
+      message: `Invalid sourceKind: ${String(input.sourceKind)}.`,
+      retryable: false
+    });
+  }
+  const buildName = assertBoundedString(input.buildName, "buildName", 120, true)!;
+  const charClass = assertBoundedString(input.class, "class", 64, true)!;
+  const ascendancy = assertBoundedString(input.ascendancy, "ascendancy", 64, false);
+  const mainSkill = assertBoundedString(input.mainSkill, "mainSkill", 120, true)!;
+  const guideVariant = assertBoundedString(input.guideVariant, "guideVariant", 120, false);
+  const stage = assertBoundedString(input.stage, "stage", 120, false);
+  const gamePatch = assertBoundedString(input.gamePatch, "gamePatch", 32, false);
+  const notes = assertBoundedString(input.notes, "notes", 2000, false);
+  const guideUrl = input.guideUrl !== undefined && input.guideUrl.trim() !== ""
+    ? validateGuideUrl(input.guideUrl.trim())
+    : undefined;
+
+  if (!input.coreLogic || typeof input.coreLogic !== "object") {
+    throw new Poe2McpError({
+      errorCode: "ERR_INVALID_INPUT",
+      message: "coreLogic is required.",
+      retryable: false
+    });
+  }
+  const summary = assertBoundedString(input.coreLogic.summary, "coreLogic.summary", 2000, true)!;
+  const coreLogic: BuildCoreLogic = { summary };
+
+  if (input.coreLogic.minLevel !== undefined) {
+    if (!Number.isInteger(input.coreLogic.minLevel) || input.coreLogic.minLevel < 1 || input.coreLogic.minLevel > 100) {
+      throw new Poe2McpError({
+        errorCode: "ERR_INVALID_INPUT",
+        message: "coreLogic.minLevel must be an integer between 1 and 100.",
+        retryable: false
+      });
+    }
+    coreLogic.minLevel = input.coreLogic.minLevel;
+  }
+  const requiredAscendancy = assertBoundedString(
+    input.coreLogic.requiredAscendancy,
+    "coreLogic.requiredAscendancy",
+    64,
+    false
+  );
+  if (requiredAscendancy) coreLogic.requiredAscendancy = requiredAscendancy;
+
+  const requiredSkills = assertBoundedStringArray(input.coreLogic.requiredSkills, "coreLogic.requiredSkills");
+  if (requiredSkills) coreLogic.requiredSkills = requiredSkills;
+
+  const requiredKeystones = assertBoundedStringArray(input.coreLogic.requiredKeystones, "coreLogic.requiredKeystones");
+  if (requiredKeystones) coreLogic.requiredKeystones = requiredKeystones;
+
+  const requiredUniques = assertBoundedStringArray(input.coreLogic.requiredUniques, "coreLogic.requiredUniques");
+  if (requiredUniques) coreLogic.requiredUniques = requiredUniques;
+
+  if (input.coreLogic.minSpirit !== undefined) {
+    if (typeof input.coreLogic.minSpirit !== "number" || Number.isNaN(input.coreLogic.minSpirit) || input.coreLogic.minSpirit < 0) {
+      throw new Poe2McpError({
+        errorCode: "ERR_INVALID_INPUT",
+        message: "coreLogic.minSpirit must be a non-negative number.",
+        retryable: false
+      });
+    }
+    coreLogic.minSpirit = input.coreLogic.minSpirit;
+  }
+
+  if (input.coreLogic.minAttributes !== undefined) {
+    const attrs: NonNullable<BuildCoreLogic["minAttributes"]> = {};
+    for (const key of ["str", "dex", "int"] as const) {
+      const val = input.coreLogic.minAttributes[key];
+      if (val !== undefined) {
+        if (typeof val !== "number" || Number.isNaN(val) || val < 0) {
+          throw new Poe2McpError({
+            errorCode: "ERR_INVALID_INPUT",
+            message: `coreLogic.minAttributes.${key} must be a non-negative number.`,
+            retryable: false
+          });
+        }
+        attrs[key] = val;
+      }
+    }
+    if (Object.keys(attrs).length > 0) {
+      coreLogic.minAttributes = attrs;
+    }
+  }
+
+  return {
+    buildName,
+    sourceKind: input.sourceKind,
+    class: charClass,
+    ...(ascendancy ? { ascendancy } : {}),
+    mainSkill,
+    coreLogic,
+    ...(guideUrl ? { guideUrl } : {}),
+    ...(guideVariant ? { guideVariant } : {}),
+    ...(stage ? { stage } : {}),
+    ...(gamePatch ? { gamePatch } : {}),
+    ...(notes ? { notes } : {})
+  };
+}
+
+export function computeBuildContext(
+  char: CharacterRecord | null,
+  inferredFromSnapshot?: InferredSnapshotProfile,
+  nowMs: number = Date.now()
+): BuildContextResult {
+  if (!char) {
+    return {
+      activeCharacterId: null,
+      buildProfile: null,
+      transitionTarget: null,
+      hasSnapshot: false,
+      needsProfileSetup: true,
+      profileStale: false,
+      profileAgeHours: null,
+      checkRecentlyFailed: false,
+      hasTransitionTarget: false,
+      evidenceMode: "guide_text_only"
+    };
+  }
+
+  const buildProfile = char.buildProfile ?? null;
+  const transitionTarget = char.transitionTarget ?? null;
+  const hasSnapshot = Boolean(char.activeSnapshot);
+  const needsProfileSetup = !buildProfile;
+  const hasTransitionTarget = Boolean(transitionTarget);
+
+  let profileStale = false;
+  let profileAgeHours: number | null = null;
+
+  if (buildProfile?.guideUrl) {
+    if (!buildProfile.sourceCheckedAt) {
+      profileStale = true;
+    } else {
+      const checkedMs = Date.parse(buildProfile.sourceCheckedAt);
+      if (Number.isNaN(checkedMs)) {
+        profileStale = true;
+      } else {
+        const ageMs = Math.max(0, nowMs - checkedMs);
+        profileAgeHours = Math.round((ageMs / 3_600_000) * 10) / 10;
+        profileStale = ageMs >= PROFILE_TTL_MS;
+      }
+    }
+  }
+
+  const attemptMs = buildProfile?.lastCheckAttemptAt ? Date.parse(buildProfile.lastCheckAttemptAt) : Number.NaN;
+  const checkRecentlyFailed = Boolean(
+    buildProfile?.lastCheckError &&
+      !Number.isNaN(attemptMs) &&
+      nowMs - attemptMs < PROFILE_RETRY_COOLDOWN_MS
+  );
+
+  let evidenceMode: EvidenceMode;
+  if (!hasSnapshot) {
+    evidenceMode = "guide_text_only";
+  } else if (hasTransitionTarget && !transitionTarget!.targetGuideSnapshotHash) {
+    evidenceMode = "mixed";
+  } else {
+    evidenceMode = "pob_calculated";
+  }
+
+  return {
+    activeCharacterId: char.id,
+    characterLabel: char.label,
+    buildProfile,
+    transitionTarget,
+    hasSnapshot,
+    ...(inferredFromSnapshot ? { inferredFromSnapshot } : {}),
+    needsProfileSetup,
+    profileStale,
+    profileAgeHours,
+    checkRecentlyFailed,
+    hasTransitionTarget,
+    evidenceMode
+  };
+}
+
 export class LocalStateStore {
   readonly homeDir: string;
   readonly statePath: string;
@@ -292,11 +566,11 @@ export class LocalStateStore {
 
   loadState(): StateFile {
     if (!fs.existsSync(this.statePath)) {
-      return { schemaVersion: 1, activeCharacterId: null, characters: [] };
+      return { schemaVersion: 2, activeCharacterId: null, characters: [] };
     }
     const raw = fs.readFileSync(this.statePath, "utf8");
     const parsed = JSON.parse(raw) as Partial<StateFile>;
-    if (parsed.schemaVersion !== 1 || !Array.isArray(parsed.characters)) {
+    if (parsed.schemaVersion !== 2 || !Array.isArray(parsed.characters)) {
       throw new Poe2McpError({
         errorCode: "ERR_UNSUPPORTED_STATE_VERSION",
         message: `Unsupported state.json schemaVersion: ${String(parsed.schemaVersion)}`,
@@ -466,28 +740,148 @@ export class LocalStateStore {
     });
   }
 
-  async setGuideStage(characterId: string | undefined, stage: string): Promise<GuideRef> {
+  async setGuideStage(
+    characterId: string | undefined,
+    stage: string
+  ): Promise<{ stage: string; guide?: GuideRef; buildProfile?: BuildProfile }> {
     return this.withStateLock(async () => {
       const state = this.loadState();
       const char = this.getActiveOrTargetCharacter(state, characterId);
-      const trimmed = stage.trim();
-      if (!trimmed) {
-        throw new Poe2McpError({
-          errorCode: "ERR_INVALID_INPUT",
-          message: "Guide stage must be a non-empty string.",
-          retryable: false
-        });
+      const trimmed = assertBoundedString(stage, "stage", 120, true)!;
+      if (char.buildProfile) {
+        char.buildProfile.stage = trimmed;
+        char.buildProfile.profileUpdatedAt = new Date().toISOString();
+        await this.saveState(state);
+        return { stage: trimmed, buildProfile: char.buildProfile, ...(char.guide ? { guide: char.guide } : {}) };
       }
       if (!char.guide) {
         throw new Poe2McpError({
           errorCode: "ERR_NO_SNAPSHOT",
-          message: "No guide is attached to this character.",
+          message: "No buildProfile or guide is attached to this character. Set a profile via poe2_build_profile(action='set') first.",
           retryable: false
         });
       }
       char.guide.lastConfirmedStage = trimmed;
       await this.saveState(state);
-      return char.guide;
+      return { stage: trimmed, guide: char.guide };
+    });
+  }
+
+  async setBuildProfile(
+    characterId: string | undefined,
+    input: BuildProfileInput,
+    nowMs: number = Date.now()
+  ): Promise<{ characterId: string; buildProfile: BuildProfile }> {
+    return this.withStateLock(async () => {
+      const state = this.loadState();
+      const char = this.getActiveOrTargetCharacter(state, characterId);
+      const validated = validateBuildProfileInput(input);
+      const nowIso = new Date(nowMs).toISOString();
+      const profile: BuildProfile = {
+        ...validated,
+        profileUpdatedAt: nowIso,
+        ...(validated.guideUrl ? { sourceCheckedAt: nowIso } : {})
+      };
+      char.buildProfile = profile;
+      await this.saveState(state);
+      return { characterId: char.id, buildProfile: profile };
+    });
+  }
+
+  async markBuildProfileChecked(
+    characterId: string | undefined,
+    status: "up_to_date" | "failed",
+    error?: string,
+    nowMs: number = Date.now()
+  ): Promise<{ characterId: string; buildProfile: BuildProfile; profileStale: boolean }> {
+    return this.withStateLock(async () => {
+      const state = this.loadState();
+      const char = this.getActiveOrTargetCharacter(state, characterId);
+      if (!char.buildProfile || !char.buildProfile.guideUrl) {
+        throw new Poe2McpError({
+          errorCode: "ERR_INVALID_INPUT",
+          message: "Character has no guideUrl-backed buildProfile to mark as checked.",
+          retryable: false
+        });
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      char.buildProfile.lastCheckAttemptAt = nowIso;
+      if (status === "up_to_date") {
+        char.buildProfile.sourceCheckedAt = nowIso;
+        delete char.buildProfile.lastCheckError;
+      } else {
+        char.buildProfile.lastCheckError = sanitizeCheckError(error);
+      }
+      await this.saveState(state);
+      const ctx = computeBuildContext(char, undefined, nowMs);
+      return { characterId: char.id, buildProfile: char.buildProfile, profileStale: ctx.profileStale };
+    });
+  }
+
+  async setTransitionTarget(
+    characterId: string | undefined,
+    targetInput: BuildProfileInput,
+    status: "evaluating" | "in_progress" = "evaluating",
+    targetGuideSnapshotHash?: string,
+    nowMs: number = Date.now()
+  ): Promise<{ characterId: string; transitionTarget: TransitionTarget }> {
+    return this.withStateLock(async () => {
+      const state = this.loadState();
+      const char = this.getActiveOrTargetCharacter(state, characterId);
+      const validated = validateBuildProfileInput(targetInput);
+      const nowIso = new Date(nowMs).toISOString();
+      const targetProfile: BuildProfile = {
+        ...validated,
+        profileUpdatedAt: nowIso,
+        ...(validated.guideUrl ? { sourceCheckedAt: nowIso } : {})
+      };
+      const transitionTarget: TransitionTarget = {
+        target: targetProfile,
+        setAt: nowIso,
+        status,
+        ...(targetGuideSnapshotHash?.trim() ? { targetGuideSnapshotHash: targetGuideSnapshotHash.trim() } : {})
+      };
+      char.transitionTarget = transitionTarget;
+      await this.saveState(state);
+      return { characterId: char.id, transitionTarget };
+    });
+  }
+
+  async commitTransition(
+    characterId?: string,
+    nowMs: number = Date.now()
+  ): Promise<{ characterId: string; buildProfile: BuildProfile; transitionCleared: true }> {
+    return this.withStateLock(async () => {
+      const state = this.loadState();
+      const char = this.getActiveOrTargetCharacter(state, characterId);
+      if (!char.transitionTarget) {
+        throw new Poe2McpError({
+          errorCode: "ERR_INVALID_INPUT",
+          message: "No transitionTarget exists for this character.",
+          retryable: false
+        });
+      }
+      const nowIso = new Date(nowMs).toISOString();
+      const promoted: BuildProfile = {
+        ...char.transitionTarget.target,
+        profileUpdatedAt: nowIso
+      };
+      char.buildProfile = promoted;
+      delete char.transitionTarget;
+      await this.saveState(state);
+      return { characterId: char.id, buildProfile: promoted, transitionCleared: true };
+    });
+  }
+
+  async cancelTransition(
+    characterId?: string
+  ): Promise<{ characterId: string; transitionCleared: true }> {
+    return this.withStateLock(async () => {
+      const state = this.loadState();
+      const char = this.getActiveOrTargetCharacter(state, characterId);
+      delete char.transitionTarget;
+      await this.saveState(state);
+      return { characterId: char.id, transitionCleared: true };
     });
   }
 

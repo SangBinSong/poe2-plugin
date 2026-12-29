@@ -47,11 +47,12 @@ codex mcp get poe2-mcp
 
 ---
 
-## 5-Tool MCP Surface / MCP 도구 구성
+## 6-Tool MCP Surface / MCP 도구 구성
 
 | Tool | Purpose (EN / KO) |
 | --- | --- |
-| `poe2_character` | Manage character slots (`list`, `register`, `select`, `unlink`), open saved `poe.ninja` shortcuts (`open_page`), attach/unlink build guides (`set_guide`, `unlink_guide`), track guide stages (`set_guide_stage`), and clear working patches (`clear_working_patch`). / 캐릭터 슬롯, `poe.ninja` 바로가기, 가이드 URL·진행 단계(`set_guide_stage`) 및 임시 패치 초기화(`clear_working_patch`) 관리 |
+| `poe2_build_profile` | Fast local context gate (`get_context`), canonical build profile CRUD (`set`), 24h web-guide freshness tracking (`mark_checked`), and atomic mid-leveling transition lifecycle (`set_transition`, `commit_transition`, `cancel_transition`). / 빠른 로컬 컨텍스트 게이트(`get_context`), 정규 빌드 프로필(`set`), 웹 공략 24시간 신선도 관리(`mark_checked`), 빌드 전환 라이프사이클(`set_transition`, `commit_transition`, `cancel_transition`) |
+| `poe2_character` | Manage character slots (`list`, `register`, `select`, `unlink`), open saved `poe.ninja` shortcuts (`open_page`), attach/unlink build guides (`set_guide`, `unlink_guide`), track stage (`set_guide_stage`, canonical on `buildProfile.stage` when set), and clear working patches (`clear_working_patch`). / 캐릭터 슬롯, `poe.ninja` 바로가기, 가이드 URL·진행 단계(`set_guide_stage`) 및 임시 패치 초기화(`clear_working_patch`) 관리 |
 | `poe2_engine` | Inspect headless PoB2 `v0.28.0` runtime `status`, run opt-in `install` (host-confirmable side effect), and read sanitized `diagnostics`. / PoB2 `v0.28.0` 헤드리스 런타임 상태 확인, 옵트인 설치(호스트 확인 필요) 및 정제된 진단 로그 조회 |
 | `poe2_import_pob` | Decode and validate PoB2 codes via `clipboard` (default, host-confirmable), local `file`, or opt-in `inline`, and promote Tier 2 snapshots via `confirmHash`. / 클립보드(기본)·로컬 파일·인라인(옵트인) PoB2 코드 디코딩/검증 및 Tier 2 스냅샷 확정 |
 | `poe2_get_build_summary` | Return structured, PII-redacted build summaries (`items`, `skills`, `passives`, `offense`, `defense`, `attributes`, `config`, `presets`) with guide presets (`itemSetId`, `skillSetId`, `specIndex`), `compareGuidePassives`, working patch support, and freshness metadata (`sourceUpdatedAt`, `localReadAt`, `stale`). / 개인정보 제거 구조화 빌드 요약(공격·방어·속성·패시브 확장), 가이드 프리셋, 패시브 비교(`compareGuidePassives`), 임시 패치 및 신선도 메타데이터 반환 |
@@ -62,7 +63,8 @@ codex mcp get poe2-mcp
 ## Privacy & Local-Only Architecture / 프라이버시 및 로컬 전용 아키텍처
 
 - **Zero Credentials (자격 증명 미보관):** Never requests, reads, or stores game passwords, `POESESSID` cookies, or OAuth tokens.
-- **Local Shared State (로컬 공유 상태):** All snapshots, character slots, and runtime files are stored locally under `%LOCALAPPDATA%\poe2-mcp\` (overridable via `POE2_MCP_HOME`), shared safely between Codex and Antigravity.
+- **Local Shared State (로컬 공유 상태):** All snapshots, character slots, canonical `buildProfile`/`transitionTarget` (`state.json` `schemaVersion: 2`), and runtime files are stored locally under `%LOCALAPPDATA%\poe2-mcp\` (overridable via `POE2_MCP_HOME`), shared safely between Codex and Antigravity. `schemaVersion: 1` files are rejected cleanly with `ERR_UNSUPPORTED_STATE_VERSION`.
+- **24-Hour Web-Guide Freshness (웹 공략 24시간 신선도):** `poe2_build_profile(action="get_context")` deterministically checks `sourceCheckedAt` against a 24-hour TTL for `guideUrl`-backed profiles only (self-made builds never go stale on time). Web reads stay in the host AI; on fetch failures (e.g., Cloudflare/offline), `mark_checked(status="failed")` records the error and falls back to the cached profile with a 1-line warning. / `guideUrl` 기반 프로필에만 24시간 TTL을 적용하며, 웹 확인 실패 시 캐시된 프로필과 1줄 경고로 폴백합니다.
 - **Raw PoB Codes Out of Model Context (원본 PoB 코드 격리):** `poe2_import_pob(mode="clipboard")` (default) and `mode="file"` process raw PoB codes locally without sending raw strings to the LLM, and `poe2_get_build_summary` strips account names, character names, and free-text notes.
 
 ---

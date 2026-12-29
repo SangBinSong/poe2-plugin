@@ -1,13 +1,51 @@
 ---
 name: poe2-advisor
 description: >-
-  Path of Exile 2 (PoE2) build advisor workflow. Use when the user asks to
-  register or refresh a PoE2 character from poe.ninja or a PoB2 code, attach
-  a leveling/endgame build guide, inspect character stats/gear/passives, or
-  simulate item/passive upgrades via the poe2-mcp server.
+  Path of Exile 2 (PoE2) build advisor workflow. Use for explicit MCP tasks
+  (registering/refreshing a PoE2 character from poe.ninja or a PoB2 code,
+  managing build profiles, attaching a leveling/endgame guide, simulating
+  item/passive upgrades) AND for general plain-chat PoE2 questions about
+  builds, survival/dying, gear or item comparison, skills/supports, leveling,
+  or mid-leveling build switches/respecs.
 ---
 
 # PoE2 Build Advisor Skill (`poe2-advisor`)
+
+## 1. Mandatory Context-First Gate
+
+Before answering **any** PoE2 gameplay, build, survival/dying, item comparison, skill/support, leveling, or build-switch question—even in plain chat without explicit MCP commands:
+
+1. **First tool call (fast, ~1ms, no Lua):** Call `poe2_build_profile(action="get_context")`.
+2. **Start your reply with a compact 1-line context badge:**
+   `[Character Label | Lv.XX Ascendancy | Build Name | Guide Status]`
+   (e.g., `[Main | Lv.42 Deadeye | Lightning Arrow | Guide: Fresh (3.2h)]`, `[Main | Lv.20 Duelist | Unset | guide_text_only]`, or `[No Character | Profile Unset]`).
+3. **Follow the matching branch from `get_context`:**
+   - **`needsProfileSetup === true` (No-Build Discovery Flow):**
+     - If `inferredFromSnapshot` is present, confirm the inferred `class`, `ascendancy`, `level`, and `mainSkill` in one sentence, then save via `poe2_build_profile(action="set")`.
+     - If no snapshot exists, ask once for the player's class/ascendancy, level, main skill, and whether they follow a guide URL.
+     - If the player has **no predefined guide**, run web search to find and compare **2–3 matching PoE2 builds**, let them choose (or confirm self-made), and persist the chosen build via `poe2_build_profile(action="set")` (`sourceKind: "web_recommended"` or `"self_made"`).
+   - **`profileStale === true` and `checkRecentlyFailed === false` (24-Hour Freshness Protocol):**
+     - Re-check `buildProfile.guideUrl` in the host AI (never scrape inside MCP).
+     - **Strict Non-Bypass Rule:** Never attempt to solve, wait out, or bypass Cloudflare challenges, CAPTCHAs, or login walls.
+     - If the guide **changed**: call `poe2_build_profile(action="set", ...)` and briefly tell the user what changed.
+     - If the guide is **unchanged**: call `poe2_build_profile(action="mark_checked", status="up_to_date")` and confirm freshness in one line.
+     - If the check **failed** (e.g., Cloudflare/offline/timeout): call `poe2_build_profile(action="mark_checked", status="failed", error="...")`, proceed using the cached profile, and show a one-line warning with the cached age (`profileAgeHours`).
+   - **`profileStale === true` and `checkRecentlyFailed === true`:** Do **not** retry the web fetch right away; answer from the cached profile and note the cached age and last error in one line.
+   - **`profileDriftWarning` from `poe2_import_pob`:** Whenever an import returns `profileDriftWarning`, show it and ask whether the player switched builds or wants to update `buildProfile` (or promote `transitionTarget`).
+
+## Key-Point-Logic Gated Build Transition Protocol
+
+When a player asks to evaluate or perform a mid-leveling build switch from their current `buildProfile` to a target build:
+
+1. Save the target build via `poe2_build_profile(action="set_transition", target=..., status="evaluating" | "in_progress")`.
+2. Present the transition analysis in four structured parts:
+   - **Verdict:** `Go` / `Hold` / `Conditional`.
+   - **`coreLogic` Gate Table:** Check `minLevel`, `requiredAscendancy`, `requiredSkills`, `requiredKeystones`, `requiredUniques`, `minSpirit`, and `minAttributes`.
+     - When `evidenceMode === "pob_calculated"`: verify numerically against the active PoB snapshot (`PASS` / `BLOCKED`).
+     - When `evidenceMode === "guide_text_only"` or `"mixed"`: present missing numeric checks as a **self-check checklist** and **never** fabricate DPS, EHP, or passive respec node counts.
+   - **Change Scope & Step-by-Step Switch Order:** List passive changes, gear/unique slots, skills/supports, and spirit/attribute adjustments in order (passives → required gear/uniques → skills/supports/spirit).
+   - **Out-of-Scope Note:** Automatic gold respec cost calculation is explicitly out of scope.
+3. Once the player completes the switch, call `poe2_build_profile(action="commit_transition")` to atomically promote the target to `buildProfile` and clear `transitionTarget` (or `cancel_transition` if abandoned).
 
 ## Role & Boundaries
 

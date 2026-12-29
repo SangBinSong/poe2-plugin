@@ -197,7 +197,14 @@ test("Gate 3 & 4 live stdio JSON-RPC E2E across all 5 MCP tools", async () => {
     const listed = await client.listTools();
     assert.deepEqual(
       listed.tools.map((t) => t.name).sort(),
-      ["poe2_character", "poe2_engine", "poe2_get_build_summary", "poe2_import_pob", "poe2_simulate_change"]
+      [
+        "poe2_build_profile",
+        "poe2_character",
+        "poe2_engine",
+        "poe2_get_build_summary",
+        "poe2_import_pob",
+        "poe2_simulate_change"
+      ]
     );
 
     // poe2_engine checks before engine is installed
@@ -812,6 +819,171 @@ test("Wave 3 E2E: structured summary, presets, guide passives, stage, working pa
     });
     assert.equal(simSchemaCheck.isError, true);
     assert.equal(parseToolJson(simSchemaCheck).errorCode, "ERR_ENGINE_NOT_READY");
+  } finally {
+    await client.close();
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("Build profile context gate, 24h freshness, transition lifecycle, and drift warning E2E", async () => {
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "poe2-mcp-bp-e2e-"));
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [SERVER_ENTRY],
+    cwd: REPO_ROOT,
+    env: buildStringEnv({ POE2_MCP_HOME: tempHome })
+  });
+  const client = new Client({ name: "poe2-bp-e2e-client", version: "0.2.0" });
+
+  try {
+    await client.connect(transport);
+
+    // 1. No active character yet
+    const emptyCtx = parseToolJson(
+      await client.callTool({ name: "poe2_build_profile", arguments: { action: "get_context" } })
+    );
+    assert.equal(emptyCtx.activeCharacterId, null);
+    assert.equal(emptyCtx.needsProfileSetup, true);
+    assert.equal(emptyCtx.hasSnapshot, false);
+    assert.equal(emptyCtx.evidenceMode, "guide_text_only");
+
+    // 2. Register character with no profile and no snapshot
+    const reg = parseToolJson(
+      await client.callTool({
+        name: "poe2_character",
+        arguments: { action: "register", label: "Gate Duelist", provider: "kakao" }
+      })
+    );
+    const charId = String((reg.character as { id: string }).id);
+
+    const noSnapCtx = parseToolJson(
+      await client.callTool({ name: "poe2_build_profile", arguments: { action: "get_context" } })
+    );
+    assert.equal(noSnapCtx.activeCharacterId, charId);
+    assert.equal(noSnapCtx.needsProfileSetup, true);
+    assert.equal(noSnapCtx.hasSnapshot, false);
+    assert.equal(noSnapCtx.evidenceMode, "guide_text_only");
+
+    // 3. Import PoB snapshot with no profile -> confirm pending -> inferredFromSnapshot populated & pob_calculated
+    const imported = parseToolJson(
+      await client.callTool({
+        name: "poe2_import_pob",
+        arguments: { target: "character", mode: "inline", code: encodePob(CHAR_LVL20_XML) }
+      })
+    );
+    assert.equal(imported.status, "pending_confirmation");
+    const confirmedImport = parseToolJson(
+      await client.callTool({
+        name: "poe2_import_pob",
+        arguments: { target: "character", confirmHash: String(imported.pendingHash) }
+      })
+    );
+    assert.equal(confirmedImport.status, "updated");
+
+    const inferredCtx = parseToolJson(
+      await client.callTool({ name: "poe2_build_profile", arguments: { action: "get_context" } })
+    );
+    assert.equal(inferredCtx.needsProfileSetup, true);
+    assert.equal(inferredCtx.hasSnapshot, true);
+    assert.equal(inferredCtx.evidenceMode, "pob_calculated");
+    assert.deepEqual(inferredCtx.inferredFromSnapshot, {
+      class: "Duelist",
+      level: 20,
+      mainSkill: "Charged Slash"
+    });
+
+    // 4. Set profile -> fresh; mark_checked(failed) -> error recorded & checkRecentlyFailed = true
+    const setRes = parseToolJson(
+      await client.callTool({
+        name: "poe2_build_profile",
+        arguments: {
+          action: "set",
+          profile: {
+            buildName: "Charged Slash Starter",
+            sourceKind: "web_guide",
+            class: "Duelist",
+            mainSkill: "Charged Slash",
+            guideUrl: "https://mobalytics.gg/poe-2/builds/charged-slash",
+            coreLogic: { summary: "Fast melee starter" }
+          }
+        }
+      })
+    );
+    assert.equal((setRes.buildProfile as { buildName: string }).buildName, "Charged Slash Starter");
+
+    const freshCtx = parseToolJson(
+      await client.callTool({ name: "poe2_build_profile", arguments: { action: "get_context" } })
+    );
+    assert.equal(freshCtx.needsProfileSetup, false);
+    assert.equal(freshCtx.profileStale, false);
+    assert.equal(freshCtx.hasTransitionTarget, false);
+
+    const failCheck = parseToolJson(
+      await client.callTool({
+        name: "poe2_build_profile",
+        arguments: { action: "mark_checked", status: "failed", error: "Cloudflare challenge" }
+      })
+    );
+    assert.equal((failCheck.buildProfile as { lastCheckError: string }).lastCheckError, "Cloudflare challenge");
+
+    const afterFailCtx = parseToolJson(
+      await client.callTool({ name: "poe2_build_profile", arguments: { action: "get_context" } })
+    );
+    assert.equal(afterFailCtx.checkRecentlyFailed, true);
+
+    // 5. Transition lifecycle: set_transition -> mixed -> commit_transition
+    await client.callTool({
+      name: "poe2_build_profile",
+      arguments: {
+        action: "set_transition",
+        status: "evaluating",
+        target: {
+          buildName: "Cyclone Endgame",
+          sourceKind: "web_guide",
+          class: "Duelist",
+          mainSkill: "Cyclone",
+          guideUrl: "https://mobalytics.gg/poe-2/builds/cyclone-duelist-build-leveling-starter",
+          coreLogic: { summary: "Channeling Cyclone with Onslaught", minLevel: 40 }
+        }
+      }
+    });
+
+    const transCtx = parseToolJson(
+      await client.callTool({ name: "poe2_build_profile", arguments: { action: "get_context" } })
+    );
+    assert.equal(transCtx.hasTransitionTarget, true);
+    assert.equal(transCtx.evidenceMode, "mixed");
+
+    const committed = parseToolJson(
+      await client.callTool({ name: "poe2_build_profile", arguments: { action: "commit_transition" } })
+    );
+    assert.equal(committed.transitionCleared, true);
+    assert.equal((committed.buildProfile as { buildName: string }).buildName, "Cyclone Endgame");
+
+    const afterCommitCtx = parseToolJson(
+      await client.callTool({ name: "poe2_build_profile", arguments: { action: "get_context" } })
+    );
+    assert.equal(afterCommitCtx.hasTransitionTarget, false);
+    assert.equal(afterCommitCtx.evidenceMode, "pob_calculated");
+    assert.equal((afterCommitCtx.buildProfile as { mainSkill: string }).mainSkill, "Cyclone");
+
+    // 6. Drift warning on import confirmHash when snapshot mainSkill differs from buildProfile ("Cyclone" vs "Charged Slash")
+    const driftPending = parseToolJson(
+      await client.callTool({
+        name: "poe2_import_pob",
+        arguments: { target: "character", mode: "inline", code: encodePob(CHAR_LVL40_XML) }
+      })
+    );
+    assert.equal(driftPending.status, "pending_confirmation");
+    const driftImport = parseToolJson(
+      await client.callTool({
+        name: "poe2_import_pob",
+        arguments: { target: "character", confirmHash: String(driftPending.pendingHash) }
+      })
+    );
+    assert.equal(driftImport.status, "updated");
+    assert.equal(typeof driftImport.profileDriftWarning, "string");
+    assert.ok((driftImport.profileDriftWarning as string).includes("mainSkill"));
   } finally {
     await client.close();
     fs.rmSync(tempHome, { recursive: true, force: true });

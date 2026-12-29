@@ -21,11 +21,13 @@ import {
   parseAndValidatePobXml,
   sha256Hex
 } from "./pob-codec.js";
-import { LocalStateStore, validatePoeNinjaUrl } from "./state-store.js";
+import { computeBuildContext, LocalStateStore, validatePoeNinjaUrl } from "./state-store.js";
 import {
   AtomicSimChange,
+  BuildProfile,
   BuildSummaryResult,
   ImportPobResult,
+  InferredSnapshotProfile,
   McpErrorEnvelope,
   Poe2McpError,
   SimChange,
@@ -200,6 +202,178 @@ const server = new McpServer({
   version: "0.2.0"
 });
 
+function normalizeComparable(value?: string): string {
+  const trimmed = (value ?? "").trim().toLowerCase();
+  return trimmed === "none" ? "" : trimmed;
+}
+
+function getMainSkillFromParsed(parsed: ReturnType<typeof parseAndValidatePobXml>): string | undefined {
+  const main = parsed.skills.find((s) => s.isMainSkill) ?? parsed.skills[0];
+  const gem = main?.activeGem?.trim();
+  return gem ? gem : undefined;
+}
+
+function inferFromSnapshotXml(xml: string | null): InferredSnapshotProfile | undefined {
+  if (!xml) return undefined;
+  try {
+    const parsed = parseAndValidatePobXml(xml);
+    const mainSkill = getMainSkillFromParsed(parsed);
+    const ascendancy =
+      parsed.ascendancyName && parsed.ascendancyName.toLowerCase() !== "none"
+        ? parsed.ascendancyName
+        : undefined;
+    return {
+      class: parsed.className,
+      ...(ascendancy ? { ascendancy } : {}),
+      level: parsed.level,
+      ...(mainSkill ? { mainSkill } : {})
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function detectProfileDrift(
+  profile: BuildProfile | undefined,
+  parsedAscendancy: string | undefined,
+  parsedMainSkill: string | undefined
+): string | undefined {
+  if (!profile) return undefined;
+  const diffs: string[] = [];
+  const profileAsc = normalizeComparable(profile.ascendancy);
+  const snapAsc = normalizeComparable(parsedAscendancy);
+  if (profileAsc && snapAsc && profileAsc !== snapAsc) {
+    diffs.push(`ascendancy (${profile.ascendancy} -> ${parsedAscendancy})`);
+  }
+  const profileSkill = normalizeComparable(profile.mainSkill);
+  const snapSkill = normalizeComparable(parsedMainSkill);
+  if (profileSkill && snapSkill && profileSkill !== snapSkill) {
+    diffs.push(`mainSkill (${profile.mainSkill} -> ${parsedMainSkill})`);
+  }
+  if (diffs.length === 0) return undefined;
+  return `Imported snapshot diverges from buildProfile "${profile.buildName}": ${diffs.join(", ")}. Confirm whether you switched builds or want to update buildProfile.`;
+}
+
+const buildCoreLogicSchema = z.object({
+  summary: z.string(),
+  minLevel: z.number().int().min(1).max(100).optional(),
+  requiredAscendancy: z.string().optional(),
+  requiredSkills: z.array(z.string()).max(20).optional(),
+  requiredKeystones: z.array(z.string()).max(20).optional(),
+  requiredUniques: z.array(z.string()).max(20).optional(),
+  minSpirit: z.number().min(0).optional(),
+  minAttributes: z
+    .object({
+      str: z.number().min(0).optional(),
+      dex: z.number().min(0).optional(),
+      int: z.number().min(0).optional()
+    })
+    .optional()
+});
+
+const buildProfileInputSchema = z.object({
+  buildName: z.string(),
+  sourceKind: z.enum(["web_guide", "pob_guide", "self_made", "web_recommended"]),
+  class: z.string(),
+  ascendancy: z.string().optional(),
+  mainSkill: z.string(),
+  coreLogic: buildCoreLogicSchema,
+  guideUrl: z.string().optional(),
+  guideVariant: z.string().optional(),
+  stage: z.string().optional(),
+  gamePatch: z.string().optional(),
+  notes: z.string().optional()
+});
+
+server.tool(
+  "poe2_build_profile",
+  "Fast local context gate for per-character build profile, 24h web-guide freshness tracking, and mid-leveling transition lifecycle.",
+  {
+    action: z.enum([
+      "get_context",
+      "set",
+      "mark_checked",
+      "set_transition",
+      "commit_transition",
+      "cancel_transition"
+    ]),
+    characterId: z.string().optional(),
+    profile: buildProfileInputSchema.optional(),
+    target: buildProfileInputSchema.optional(),
+    status: z.enum(["up_to_date", "failed", "evaluating", "in_progress"]).optional(),
+    error: z.string().optional(),
+    targetGuideSnapshotHash: z.string().optional()
+  },
+  async (args) => {
+    try {
+      switch (args.action) {
+        case "get_context": {
+          const state = store.loadState();
+          const targetId = args.characterId ?? state.activeCharacterId;
+          if (!targetId) {
+            return jsonResult(computeBuildContext(null));
+          }
+          const char = store.getActiveOrTargetCharacter(state, args.characterId);
+          const inferred = char.activeSnapshot
+            ? inferFromSnapshotXml(store.readSnapshotXml(char.id, char.activeSnapshot.contentHash))
+            : undefined;
+          return jsonResult(computeBuildContext(char, inferred));
+        }
+        case "set": {
+          if (!args.profile) {
+            throw new Poe2McpError({
+              errorCode: "ERR_INVALID_INPUT",
+              message: "profile is required for set.",
+              retryable: false
+            });
+          }
+          const res = await store.setBuildProfile(args.characterId, args.profile);
+          return jsonResult(res);
+        }
+        case "mark_checked": {
+          if (args.status !== "up_to_date" && args.status !== "failed") {
+            throw new Poe2McpError({
+              errorCode: "ERR_INVALID_INPUT",
+              message: "status ('up_to_date' | 'failed') is required for mark_checked.",
+              retryable: false
+            });
+          }
+          const res = await store.markBuildProfileChecked(args.characterId, args.status, args.error);
+          return jsonResult(res);
+        }
+        case "set_transition": {
+          if (!args.target) {
+            throw new Poe2McpError({
+              errorCode: "ERR_INVALID_INPUT",
+              message: "target is required for set_transition.",
+              retryable: false
+            });
+          }
+          const transitionStatus =
+            args.status === "in_progress" || args.status === "evaluating" ? args.status : "evaluating";
+          const res = await store.setTransitionTarget(
+            args.characterId,
+            args.target,
+            transitionStatus,
+            args.targetGuideSnapshotHash
+          );
+          return jsonResult(res);
+        }
+        case "commit_transition": {
+          const res = await store.commitTransition(args.characterId);
+          return jsonResult(res);
+        }
+        case "cancel_transition": {
+          const res = await store.cancelTransition(args.characterId);
+          return jsonResult(res);
+        }
+      }
+    } catch (err) {
+      return formatError(err);
+    }
+  }
+);
+
 server.tool(
   "poe2_character",
   "Manage PoE2 character slots, poe.ninja shortcuts, and attached build guide URLs.",
@@ -320,8 +494,8 @@ server.tool(
               retryable: false
             });
           }
-          const guide = await store.setGuideStage(args.characterId, stage);
-          return jsonResult({ guide });
+          const updated = await store.setGuideStage(args.characterId, stage);
+          return jsonResult(updated);
         }
         case "clear_working_patch": {
           const char = await store.clearWorkingPatch(args.characterId);
@@ -445,6 +619,12 @@ server.tool(
       if (args.confirmHash) {
         const char = store.getActiveOrTargetCharacter(state, args.characterId);
         const promoted = await store.confirmPendingSnapshot(char.id, args.confirmHash);
+        const inferred = inferFromSnapshotXml(store.readSnapshotXml(char.id, promoted.contentHash));
+        const profileDriftWarning = detectProfileDrift(
+          char.buildProfile,
+          promoted.ascendancy,
+          inferred?.mainSkill
+        );
         const res: ImportPobResult = {
           status: "updated",
           characterId: char.id,
@@ -456,7 +636,8 @@ server.tool(
           class: promoted.class,
           ascendancy: promoted.ascendancy,
           level: promoted.level,
-          missingFields: promoted.missingFields
+          missingFields: promoted.missingFields,
+          ...(profileDriftWarning ? { profileDriftWarning } : {})
         };
         return jsonResult(res);
       }
@@ -632,6 +813,11 @@ server.tool(
       }
 
       await store.commitActiveSnapshot(char.id, meta);
+      const profileDriftWarning = detectProfileDrift(
+        char.buildProfile,
+        parsed.ascendancyName,
+        getMainSkillFromParsed(parsed)
+      );
       const res: ImportPobResult = {
         status: "updated",
         characterId: char.id,
@@ -644,7 +830,8 @@ server.tool(
         ascendancy: parsed.ascendancyName,
         level: parsed.level,
         diffSummary,
-        missingFields: parsed.missingFields
+        missingFields: parsed.missingFields,
+        ...(profileDriftWarning ? { profileDriftWarning } : {})
       };
       return jsonResult(res);
     } catch (err) {

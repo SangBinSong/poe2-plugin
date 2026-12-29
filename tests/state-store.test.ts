@@ -4,8 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { LocalStateStore, validatePoeNinjaUrl } from "../src/state-store.js";
-import { Poe2McpError, SnapshotMeta } from "../src/types.js";
+import { computeBuildContext, LocalStateStore, validatePoeNinjaUrl } from "../src/state-store.js";
+import { BuildProfileInput, Poe2McpError, PROFILE_RETRY_COOLDOWN_MS, PROFILE_TTL_MS, SnapshotMeta } from "../src/types.js";
 
 function createTempStore(): { store: LocalStateStore; dir: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "poe2-mcp-test-"));
@@ -255,7 +255,7 @@ test("LocalStateStore setGuideStage validates input and preserves lastConfirmedS
     );
 
     const updatedStage = await store.setGuideStage(char.id, "  Act 2 Boss  ");
-    assert.equal(updatedStage.lastConfirmedStage, "Act 2 Boss");
+    assert.equal(updatedStage.guide?.lastConfirmedStage, "Act 2 Boss");
     assert.equal(store.loadState().characters[0]?.guide?.lastConfirmedStage, "Act 2 Boss");
 
     const preservedNoSnap = await store.setGuide(char.id, guideUrl, "Leveling");
@@ -318,6 +318,216 @@ test("LocalStateStore manages workingPatchXmlHash and clears it on commitActiveS
     await store.stagePendingSnapshot(char.id, meta2);
     await store.confirmPendingSnapshot(char.id, "snap_2");
     assert.equal(store.loadState().characters[0]?.workingPatchXmlHash, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LocalStateStore uses schemaVersion 2 and rejects schemaVersion 1", async () => {
+  const { store, dir } = createTempStore();
+  try {
+    assert.equal(store.loadState().schemaVersion, 2);
+    await store.registerCharacter({ label: "V2 Char", provider: "kakao" });
+    assert.equal(store.loadState().schemaVersion, 2);
+
+    fs.writeFileSync(
+      store.statePath,
+      JSON.stringify({ schemaVersion: 1, activeCharacterId: null, characters: [] }, null, 2)
+    );
+    assert.throws(
+      () => store.loadState(),
+      (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_UNSUPPORTED_STATE_VERSION"
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LocalStateStore setBuildProfile validates bounds, HTTPS guideUrl, and updates stage canonically", async () => {
+  const { store, dir } = createTempStore();
+  try {
+    const char = await store.registerCharacter({ label: "Profile Ranger", provider: "kakao" });
+    const baseInput: BuildProfileInput = {
+      buildName: "Lightning Arrow Deadeye",
+      sourceKind: "web_guide",
+      class: "Ranger",
+      ascendancy: "Deadeye",
+      mainSkill: "Lightning Arrow",
+      guideUrl: "https://mobalytics.gg/poe-2/builds/la-deadeye",
+      coreLogic: {
+        summary: "Chain lightning arrows with Herald of Thunder",
+        minLevel: 31,
+        requiredSkills: ["Lightning Arrow", "Herald of Thunder"]
+      }
+    };
+
+    await assert.rejects(
+      () => store.setBuildProfile(char.id, { ...baseInput, buildName: "x".repeat(121) }),
+      (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_INVALID_INPUT"
+    );
+    await assert.rejects(
+      () => store.setBuildProfile(char.id, { ...baseInput, notes: "n".repeat(2001) }),
+      (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_INVALID_INPUT"
+    );
+    await assert.rejects(
+      () => store.setBuildProfile(char.id, { ...baseInput, guideUrl: "http://insecure.example.com/guide" }),
+      (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_INVALID_URL"
+    );
+    await assert.rejects(
+      () =>
+        store.setBuildProfile(char.id, {
+          ...baseInput,
+          coreLogic: {
+            summary: "too many skills",
+            requiredSkills: Array.from({ length: 21 }, (_, i) => `Skill ${i}`)
+          }
+        }),
+      (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_INVALID_INPUT"
+    );
+
+    const saved = await store.setBuildProfile(char.id, baseInput, Date.parse("2026-12-29T00:00:00.000Z"));
+    assert.equal(saved.buildProfile.sourceCheckedAt, "2026-12-29T00:00:00.000Z");
+
+    const stageRes = await store.setGuideStage(char.id, "Early Maps");
+    assert.equal(stageRes.buildProfile?.stage, "Early Maps");
+    assert.equal(store.loadState().characters[0]?.buildProfile?.stage, "Early Maps");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LocalStateStore enforces 24h TTL boundary, self-made exemption, and markBuildProfileChecked failure cooldown", async () => {
+  const { store, dir } = createTempStore();
+  try {
+    const t0 = Date.parse("2026-12-29T00:00:00.000Z");
+    const char = await store.registerCharacter({ label: "Freshness Char", provider: "kakao" });
+
+    // Self-made build (no guideUrl) never goes stale
+    await store.setBuildProfile(
+      char.id,
+      {
+        buildName: "My Homebrew Spark",
+        sourceKind: "self_made",
+        class: "Sorceress",
+        mainSkill: "Spark",
+        coreLogic: { summary: "Cast Spark with Arc" }
+      },
+      t0
+    );
+    const selfCtx = computeBuildContext(store.loadState().characters[0]!, undefined, t0 + 10 * PROFILE_TTL_MS);
+    assert.equal(selfCtx.profileStale, false);
+    assert.equal(selfCtx.profileAgeHours, null);
+
+    // Guide-backed build: 23h59m fresh, 24h00m stale
+    await store.setBuildProfile(
+      char.id,
+      {
+        buildName: "Spark Stormweaver",
+        sourceKind: "web_guide",
+        class: "Sorceress",
+        ascendancy: "Stormweaver",
+        mainSkill: "Spark",
+        guideUrl: "https://maxroll.gg/poe2/build-guides/spark-stormweaver",
+        coreLogic: { summary: "Mana stacking Spark" }
+      },
+      t0
+    );
+
+    const freshCtx = computeBuildContext(store.loadState().characters[0]!, undefined, t0 + PROFILE_TTL_MS - 60_000);
+    assert.equal(freshCtx.profileStale, false);
+    assert.equal(freshCtx.profileAgeHours, 24);
+
+    const staleTime = t0 + PROFILE_TTL_MS;
+    const staleCtx = computeBuildContext(store.loadState().characters[0]!, undefined, staleTime);
+    assert.equal(staleCtx.profileStale, true);
+    assert.equal(staleCtx.checkRecentlyFailed, false);
+
+    // Failed check keeps profileStale = true and sets checkRecentlyFailed within 1h
+    const failed = await store.markBuildProfileChecked(char.id, "failed", "Cloudflare 403\nblocked", staleTime);
+    assert.equal(failed.profileStale, true);
+    assert.equal(failed.buildProfile.lastCheckError, "Cloudflare 403 blocked");
+
+    const withinCooldown = computeBuildContext(store.loadState().characters[0]!, undefined, staleTime + 30 * 60_000);
+    assert.equal(withinCooldown.profileStale, true);
+    assert.equal(withinCooldown.checkRecentlyFailed, true);
+
+    const afterCooldown = computeBuildContext(store.loadState().characters[0]!, undefined, staleTime + PROFILE_RETRY_COOLDOWN_MS);
+    assert.equal(afterCooldown.profileStale, true);
+    assert.equal(afterCooldown.checkRecentlyFailed, false);
+
+    // Successful check resets sourceCheckedAt and clears lastCheckError
+    const checked = await store.markBuildProfileChecked(char.id, "up_to_date", undefined, staleTime + 60_000);
+    assert.equal(checked.profileStale, false);
+    assert.equal(checked.buildProfile.lastCheckError, undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LocalStateStore manages setTransitionTarget, atomic commitTransition, and cancelTransition", async () => {
+  const { store, dir } = createTempStore();
+  try {
+    const t0 = Date.parse("2026-12-29T00:00:00.000Z");
+    const char = await store.registerCharacter({ label: "Switch Char", provider: "kakao" });
+
+    await assert.rejects(
+      () => store.commitTransition(char.id),
+      (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_INVALID_INPUT"
+    );
+
+    await store.setBuildProfile(
+      char.id,
+      {
+        buildName: "Campaign Starter",
+        sourceKind: "self_made",
+        class: "Ranger",
+        mainSkill: "Poisonburst Arrow",
+        coreLogic: { summary: "Poison leveling" }
+      },
+      t0
+    );
+
+    await store.setTransitionTarget(
+      char.id,
+      {
+        buildName: "Endgame Lightning Arrow",
+        sourceKind: "web_guide",
+        class: "Ranger",
+        ascendancy: "Deadeye",
+        mainSkill: "Lightning Arrow",
+        guideUrl: "https://mobalytics.gg/poe-2/builds/la-endgame",
+        coreLogic: { summary: "Crit bow endgame", minLevel: 65 }
+      },
+      "evaluating",
+      undefined,
+      t0 + 1000
+    );
+    assert.equal(store.loadState().characters[0]?.transitionTarget?.target.buildName, "Endgame Lightning Arrow");
+
+    await store.cancelTransition(char.id);
+    assert.equal(store.loadState().characters[0]?.transitionTarget, undefined);
+    assert.equal(store.loadState().characters[0]?.buildProfile?.buildName, "Campaign Starter");
+
+    await store.setTransitionTarget(
+      char.id,
+      {
+        buildName: "Endgame Lightning Arrow",
+        sourceKind: "web_guide",
+        class: "Ranger",
+        ascendancy: "Deadeye",
+        mainSkill: "Lightning Arrow",
+        coreLogic: { summary: "Crit bow endgame", minLevel: 65 }
+      },
+      "in_progress",
+      undefined,
+      t0 + 2000
+    );
+
+    const committed = await store.commitTransition(char.id, t0 + 5000);
+    assert.equal(committed.transitionCleared, true);
+    assert.equal(committed.buildProfile.buildName, "Endgame Lightning Arrow");
+    assert.equal(store.loadState().characters[0]?.transitionTarget, undefined);
+    assert.equal(store.loadState().characters[0]?.buildProfile?.buildName, "Endgame Lightning Arrow");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
