@@ -1,5 +1,9 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
   AtomicSimChange,
@@ -611,16 +615,40 @@ function defaultSpawnPowerShellHost(engineDir: string): WorkerProcessLike {
     });
   }
   const script = buildLuaHostPowerShellScript(engineDir);
-  const encoded = Buffer.from(script, "utf16le").toString("base64");
-  return spawn(
-    "powershell.exe",
-    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
-    {
-      cwd: engineDir,
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "pipe"]
+  const scriptPath = path.join(os.tmpdir(), `poe2-mcp-lua-host-${process.pid}-${randomUUID()}.ps1`);
+  // Prefix UTF-8 BOM so Windows PowerShell 5.1 reads the script as UTF-8 regardless of system codepage.
+  fs.writeFileSync(scriptPath, `\uFEFF${script}`, "utf8");
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    try {
+      fs.unlinkSync(scriptPath);
+    } catch {
+      // ignore cleanup failure if already removed or locked briefly
     }
-  );
+  };
+
+  let proc: ReturnType<typeof spawn>;
+  try {
+    proc = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", scriptPath],
+      {
+        cwd: engineDir,
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"]
+      }
+    );
+  } catch (err) {
+    cleanup();
+    throw err;
+  }
+
+  proc.once("exit", cleanup);
+  proc.once("error", cleanup);
+  return proc;
 }
 
 interface PendingRequest {
