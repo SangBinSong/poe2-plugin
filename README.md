@@ -21,27 +21,42 @@
 ## 빠른 시작
 
 ### 요구 사항
-- **Windows** + **Node.js 22 LTS**
+- **Windows** + **Node.js 22 LTS** *(단일 번들 `bundle/server.mjs`가 포함되어 있어 `npm install`·빌드가 필요 없습니다.)*
 - **Codex** 또는 **Antigravity**
 
-### 1. 설치 및 빌드
+### 0. AI에게 설치 맡기기
 
-```powershell
-volta install node@22
-npm install
-npm run build
-```
+Codex 또는 Antigravity 채팅창에 아래 문장을 그대로 붙여넣으면 됩니다:
 
-### 2. 호스트 연결
+> *"이 저장소의 README에 있는 AI 설치 가이드대로 `poe2-mcp`를 설치하고 연결해줘."*
+
+<details>
+<summary><strong>AI 설치 에이전트용 지침 (Codex / Antigravity)</strong></summary>
+
+1. **Node.js 확인 (기존 설치본 우선 재사용):** `node -v`로 현재 환경 또는 AI가 이미 사용 중인 Node.js가 `>=22`인지 확인합니다. 이미 Node.js 22 이상이 있으면 Volta를 새로 설치하지 말고 기존 실행 파일 경로(`where.exe node` 등)를 그대로 사용합니다. 없을 때만 Node.js 22 LTS(또는 Volta)를 설치합니다.
+2. **번들 확인 (`npm install`/빌드 생략):** 저장소에 포함된 `bundle/server.mjs`가 존재하는지 확인합니다. 일반 사용 설치에서는 `npm install`이나 `npm run build`를 실행할 필요가 없습니다.
+3. **호스트 연결:**
+   - **Antigravity:** 저장소 루트의 `plugin.json` / `mcp_config.json`을 기준으로 플러그인을 등록합니다.
+   - **Codex (Windows):** 확인된 `node.exe` 절대 경로(또는 Volta)로 아래 명령을 실행합니다.
+     - `codex mcp add poe2-mcp -- "<node-path>" "<repo-path>/bundle/server.mjs"`
+     - `%USERPROFILE%\.codex\config.toml`의 `[mcp_servers.poe2-mcp]` 아래에 `env_vars = ["LOCALAPPDATA", "APPDATA", "USERPROFILE", "PATH", "PATHEXT", "SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP", "VOLTA_HOME", "POE2_MCP_HOME"]`, `startup_timeout_sec = 30`, `tool_timeout_sec = 180`을 추가합니다.
+     - `skills/poe2-advisor/SKILL.md`를 `%USERPROFILE%\.agents\skills\poe2-advisor\SKILL.md`에 복사합니다.
+4. **설치 확인:** `codex mcp list` 및 MCP 도구 목록에 `poe2_build_profile`을 포함한 6개 도구가 노출되는지 확인한 뒤 사용자에게 결과를 보고합니다. (PoB2 런타임 설치나 `poe.ninja` 로그인은 사용자의 명시적 동의 없이 자동 진행하지 않습니다.)
+
+</details>
+
+### 1. 직접 연결하기 (`npm install`·빌드 불필요)
+
+저장소에 `bundle/server.mjs` 단일 번들이 미리 빌드되어 있으므로, Node.js 22 이상만 있으면 바로 연결할 수 있습니다.
 
 #### Antigravity
-저장소를 플러그인으로 로드하면 루트의 [plugin.json](plugin.json)과 [mcp_config.json](mcp_config.json)이 `node dist/src/server.js`를 자동으로 연결합니다.
+저장소를 플러그인으로 로드하면 루트의 [plugin.json](plugin.json)과 [mcp_config.json](mcp_config.json)이 `node bundle/server.mjs`를 자동으로 연결합니다.
 
 #### Windows Codex CLI
-빌드된 `stdio` 서버를 등록합니다 (Volta 또는 `node.exe` 절대 경로 사용):
+`node.exe` 절대 경로(또는 Volta)로 `stdio` 서버를 등록합니다:
 
 ```powershell
-codex mcp add poe2-mcp -- "C:\Program Files\Volta\volta.exe" run node "<repo-path>/dist/src/server.js"
+codex mcp add poe2-mcp -- "C:\Program Files\Volta\volta.exe" run node "<repo-path>/bundle/server.mjs"
 ```
 
 Codex는 Windows MCP 서브프로세스의 환경변수를 필터링하므로, `%USERPROFILE%\.codex\config.toml`의 `[mcp_servers.poe2-mcp]` 아래에 아래 설정을 추가해 주세요:
@@ -112,7 +127,7 @@ codex mcp get poe2-mcp
 - **게임 비간섭:** 게임 메모리 읽기, 패킷 후킹, 매크로 입력 기능을 전혀 포함하지 않습니다.
 - **원본 PoB 코드 보호:** 기본 클립보드(`mode="clipboard"`) 및 파일(`mode="file"`) 가져오기는 로컬에서만 디코딩하며, 요약 조회 시 계정명·캐릭터명·자유 메모는 LLM 컨텍스트로 보내기 전에 제거합니다.
 - **로컬 저장 위치:** 모든 캐릭터·빌드 프로필(`state.json`, `schemaVersion: 2`), 스냅샷, PoB2 런타임은 `%LOCALAPPDATA%\poe2-mcp\`에 저장되며 Codex와 Antigravity가 공유합니다. 다른 폴더를 쓰려면 `POE2_MCP_HOME` 환경변수로 지정할 수 있습니다.
-  - **v0.2.0 이전 사용자 참고:** `state.json`이 `schemaVersion: 2`로 변경되어 구버전(`schemaVersion: 1`) 파일은 거부됩니다(`ERR_UNSUPPORTED_STATE_VERSION`). 업데이트 후에는 `%LOCALAPPDATA%\poe2-mcp\state.json` 파일만 삭제하고 다시 시작해 주세요.
+  - **자동 마이그레이션:** 이전 버전 `state.json`(`schemaVersion: 1`)이 있으면 첫 실행 시 원본을 `state.v1.bak.json`으로 자동 백업한 뒤 최신 스키마로 안전하게 업그레이드합니다. 파일을 수동으로 삭제할 필요가 없습니다.
 - **웹 조회 범위:** 외부 웹 공략 확인은 질문 시점에만 호스트 AI가 수행하며(백그라운드 자동 크롤링 없음), 공략 본문 전체를 복제·저장하지 않고 요약 메타데이터만 보관합니다. 조회 실패 시(Cloudflare/오프라인 등) 캐시된 프로필과 1줄 경고로 폴백합니다.
 - **v1 / v2 안내:** v1은 GGG OAuth 앱 심사 지연을 피하기 위해 `poe.ninja`를 활용합니다. 공식 GGG OAuth 클라이언트 기반 무브라우저 직접 API 갱신은 향후 v2 옵션입니다.
 
@@ -132,10 +147,13 @@ codex mcp get poe2-mcp
 | `poe2_get_build_summary` | Return structured, PII-redacted build summaries (`items`, `skills`, `passives`, `offense`, `defense`, `attributes`, `config`, `presets`), `compareGuidePassives`, working patch support, and freshness metadata. |
 | `poe2_simulate_change` | Run isolated batch delta simulations (up to 10 candidates) supporting `item_swap` (including `clipboard` source), `passive_delta`, `skill_change`, `config_change`, `composite`, and `applyAsWorkingPatch`. |
 
-### 테스트 실행
+### 개발 · 번들 재생성 및 테스트 실행
+
+소스를 수정한 뒤에는 `npm run build`로 `dist/`와 단일 번들 `bundle/server.mjs`를 함께 다시 생성해 커밋하세요.
 
 ```powershell
-npm run build
+npm install
+npm run build   # tsc && esbuild -> bundle/server.mjs
 npm test
 ```
 

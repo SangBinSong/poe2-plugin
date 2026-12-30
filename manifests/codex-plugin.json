@@ -13,7 +13,7 @@
     "poe2-mcp": {
       "transport": "stdio",
       "command": "node",
-      "args": ["dist/src/server.js"],
+      "args": ["bundle/server.mjs"],
       "cwd": ".",
       "env": {
         "POE2_MCP_HOME": "${LOCALAPPDATA}\\poe2-mcp"

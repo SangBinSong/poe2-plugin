@@ -335,21 +335,63 @@ test("LocalStateStore manages workingPatchXmlHash and clears it on commitActiveS
   }
 });
 
-test("LocalStateStore uses schemaVersion 2 and rejects schemaVersion 1", async () => {
+test("LocalStateStore uses schemaVersion 2, auto-migrates v1 with backup, and rejects future/invalid versions", async () => {
   const { store, dir } = createTempStore();
   try {
     assert.equal(store.loadState().schemaVersion, 2);
     await store.registerCharacter({ label: "V2 Char", provider: "kakao" });
     assert.equal(store.loadState().schemaVersion, 2);
 
-    fs.writeFileSync(
-      store.statePath,
-      JSON.stringify({ schemaVersion: 1, activeCharacterId: null, characters: [] }, null, 2)
-    );
-    assert.throws(
-      () => store.loadState(),
-      (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_UNSUPPORTED_STATE_VERSION"
-    );
+    const v1Payload = {
+      schemaVersion: 1,
+      activeCharacterId: "char-v1",
+      characters: [
+        {
+          id: "char-v1",
+          label: "Legacy Duelist",
+          provider: "kakao",
+          characterPageUrl: "https://poe.ninja/poe2/builds/legacy-duelist",
+          stale: false,
+          guide: {
+            guideId: "g1",
+            url: "https://mobalytics.gg/poe-2/builds/legacy",
+            kind: "web_url_only",
+            attachedAt: "2026-12-28T00:00:00.000Z",
+            variant: "Act 1-3",
+            lastConfirmedStage: "Act 2"
+          }
+        }
+      ]
+    };
+    const v1Raw = JSON.stringify(v1Payload, null, 2);
+    fs.writeFileSync(store.statePath, v1Raw, "utf8");
+
+    const migrated = store.loadState();
+    assert.equal(migrated.schemaVersion, 2);
+    assert.equal(migrated.activeCharacterId, "char-v1");
+    assert.equal(migrated.characters[0]?.label, "Legacy Duelist");
+    assert.equal(migrated.characters[0]?.guide?.lastConfirmedStage, "Act 2");
+
+    // Backup preserves original v1 JSON
+    const backupPath = path.join(dir, "state.v1.bak.json");
+    assert.equal(fs.existsSync(backupPath), true);
+    assert.equal(fs.readFileSync(backupPath, "utf8"), v1Raw);
+
+    // Migrated file is persisted on disk as schemaVersion 2
+    const persisted = JSON.parse(fs.readFileSync(store.statePath, "utf8")) as { schemaVersion: number };
+    assert.equal(persisted.schemaVersion, 2);
+
+    // Future / invalid schema versions are rejected safely
+    for (const badVersion of [0, 99]) {
+      fs.writeFileSync(
+        store.statePath,
+        JSON.stringify({ schemaVersion: badVersion, activeCharacterId: null, characters: [] }, null, 2)
+      );
+      assert.throws(
+        () => store.loadState(),
+        (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_UNSUPPORTED_STATE_VERSION"
+      );
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -141,7 +141,8 @@ test("Plugin manifests for Antigravity and Codex are valid JSON and consistent",
     mcpServers: { "poe2-mcp": { command: string; args: string[] } };
   };
   assert.equal(antigravityMcp.mcpServers["poe2-mcp"].command, "node");
-  assert.deepEqual(antigravityMcp.mcpServers["poe2-mcp"].args, ["dist/src/server.js"]);
+  assert.deepEqual(antigravityMcp.mcpServers["poe2-mcp"].args, ["bundle/server.mjs"]);
+  assert.equal(fs.existsSync(path.join(REPO_ROOT, "bundle", "server.mjs")), true);
 
   const codexPlugin = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, ".codex-plugin", "plugin.json"), "utf8")
@@ -166,7 +167,7 @@ test("Plugin manifests for Antigravity and Codex are valid JSON and consistent",
     };
   };
   assert.equal(codexMcp.mcpServers["poe2-mcp"].command, "node");
-  assert.deepEqual(codexMcp.mcpServers["poe2-mcp"].args, ["dist/src/server.js"]);
+  assert.deepEqual(codexMcp.mcpServers["poe2-mcp"].args, ["bundle/server.mjs"]);
   assert.equal(codexMcp.mcpServers["poe2-mcp"].cwd, ".");
   assert.equal(codexMcp.mcpServers["poe2-mcp"].env_vars?.includes("LOCALAPPDATA"), true);
 
@@ -1001,6 +1002,44 @@ test("Build profile context gate, 24h freshness, transition lifecycle, and drift
     assert.equal(parseToolJson(secondRefresh).errorCode, "ERR_REFRESH_COOLDOWN");
   } finally {
     await client.close();
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test("Standalone bundle/server.mjs runs without node_modules and serves all 6 MCP tools", async () => {
+  const bundleSrc = path.join(REPO_ROOT, "bundle", "server.mjs");
+  assert.equal(fs.existsSync(bundleSrc), true, "bundle/server.mjs must exist");
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "poe2-mcp-bundle-"));
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "poe2-mcp-bundle-home-"));
+  const copiedBundle = path.join(tempDir, "server.mjs");
+  fs.copyFileSync(bundleSrc, copiedBundle);
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [copiedBundle],
+    cwd: tempDir,
+    env: buildStringEnv({ POE2_MCP_HOME: tempHome })
+  });
+  const client = new Client({ name: "poe2-bundle-smoke", version: "0.3.0" });
+
+  try {
+    await client.connect(transport);
+    const listed = await client.listTools();
+    assert.deepEqual(
+      listed.tools.map((t) => t.name).sort(),
+      [
+        "poe2_build_profile",
+        "poe2_character",
+        "poe2_engine",
+        "poe2_get_build_summary",
+        "poe2_import_pob",
+        "poe2_simulate_change"
+      ]
+    );
+  } finally {
+    await client.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
     fs.rmSync(tempHome, { recursive: true, force: true });
   }
 });

@@ -8,12 +8,13 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "poe2-mcp": "./dist/src/server.js"
+    "poe2-mcp": "./bundle/server.mjs"
   },
   "scripts": {
-    "build": "tsc",
+    "bundle": "esbuild src/server.ts --bundle --platform=node --target=node22 --format=esm --outfile=bundle/server.mjs --banner:js=\"import { createRequire as __createRequire } from 'node:module'; const require = __createRequire(import.meta.url);\"",
+    "build": "tsc && npm run bundle",
     "test": "node --test dist/tests/*.test.js",
-    "start": "node dist/src/server.js"
+    "start": "node bundle/server.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.12.0",
@@ -22,6 +23,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
     "typescript": "^5.8.3"
   }
 }

@@ -2,7 +2,7 @@
   "mcpServers": {
     "poe2-mcp": {
       "command": "node",
-      "args": ["dist/src/server.js"]
+      "args": ["bundle/server.mjs"]
     }
   }
 }

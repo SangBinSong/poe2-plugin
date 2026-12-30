@@ -539,6 +539,46 @@ export function computeBuildContext(
   };
 }
 
+export const CURRENT_STATE_SCHEMA_VERSION = 2;
+
+type StateMigrationFn = (raw: Record<string, unknown>) => Record<string, unknown>;
+
+function migrateV1ToV2(raw: Record<string, unknown>): Record<string, unknown> {
+  const characters = Array.isArray(raw.characters) ? raw.characters : [];
+  return {
+    ...raw,
+    schemaVersion: 2,
+    activeCharacterId: typeof raw.activeCharacterId === "string" ? raw.activeCharacterId : null,
+    characters
+  };
+}
+
+const STATE_MIGRATIONS: Record<number, StateMigrationFn> = {
+  1: migrateV1ToV2
+};
+
+function atomicWriteFileSync(targetPath: string, content: string | Buffer): void {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${randomUUID()}`;
+  const fd = fs.openSync(tmpPath, "w");
+  try {
+    fs.writeFileSync(fd, content);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  try {
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup failure
+    }
+    throw err;
+  }
+}
+
 export class LocalStateStore {
   readonly homeDir: string;
   readonly statePath: string;
@@ -568,18 +608,58 @@ export class LocalStateStore {
 
   loadState(): StateFile {
     if (!fs.existsSync(this.statePath)) {
-      return { schemaVersion: 2, activeCharacterId: null, characters: [] };
+      return { schemaVersion: CURRENT_STATE_SCHEMA_VERSION, activeCharacterId: null, characters: [] };
     }
     const raw = fs.readFileSync(this.statePath, "utf8");
-    const parsed = JSON.parse(raw) as Partial<StateFile>;
-    if (parsed.schemaVersion !== 2 || !Array.isArray(parsed.characters)) {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const version = parsed?.schemaVersion;
+    if (
+      typeof version !== "number" ||
+      !Number.isInteger(version) ||
+      version < 1 ||
+      version > CURRENT_STATE_SCHEMA_VERSION ||
+      !Array.isArray(parsed.characters)
+    ) {
       throw new Poe2McpError({
         errorCode: "ERR_UNSUPPORTED_STATE_VERSION",
-        message: `Unsupported state.json schemaVersion: ${String(parsed.schemaVersion)}`,
+        message: `Unsupported state.json schemaVersion: ${String(version)}`,
         retryable: false
       });
     }
-    return parsed as StateFile;
+
+    if (version < CURRENT_STATE_SCHEMA_VERSION) {
+      const startMs = Date.now();
+      const backupPath = path.join(this.homeDir, `state.v${version}.bak.json`);
+      if (!fs.existsSync(backupPath)) {
+        atomicWriteFileSync(backupPath, raw);
+      }
+
+      let current: Record<string, unknown> = parsed;
+      let currentVersion = version;
+      while (currentVersion < CURRENT_STATE_SCHEMA_VERSION) {
+        const migrate = STATE_MIGRATIONS[currentVersion];
+        if (!migrate) {
+          throw new Poe2McpError({
+            errorCode: "ERR_UNSUPPORTED_STATE_VERSION",
+            message: `No migration path from state.json schemaVersion ${currentVersion} to ${CURRENT_STATE_SCHEMA_VERSION}.`,
+            retryable: false
+          });
+        }
+        current = migrate(current);
+        currentVersion = Number(current.schemaVersion);
+      }
+
+      const migrated = current as unknown as StateFile;
+      atomicWriteFileSync(this.statePath, JSON.stringify(migrated, null, 2));
+      this.appendDiagnostic({
+        stage: "state_migration",
+        durationMs: Date.now() - startMs,
+        version: `v${version}->v${CURRENT_STATE_SCHEMA_VERSION}`
+      });
+      return migrated;
+    }
+
+    return parsed as unknown as StateFile;
   }
 
   async saveState(state: StateFile): Promise<void> {
