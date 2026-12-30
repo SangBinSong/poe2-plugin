@@ -238,7 +238,7 @@ On `CharacterRecord`:
 
 ### Target Files to Create/Modify
 
-#### 1. [`src/types.ts`](../../../orca/workspaces/poe2-mcp/src/types.ts) (Modify)
+#### 1. [`src/types.ts`](../../src/types.ts) (Modify)
 
 *   **Type / Scope**: TypeScript Shared Contracts.
 *   **Proposed Changes**:
@@ -249,7 +249,7 @@ On `CharacterRecord`:
     *   Keep `GuideRef.snapshotHash`, `url`, `kind`, `attachedAt` for PoB2 guide snapshots; deprecate/remove reliance on `GuideRef.lastConfirmedStage` and `GuideRef.variant` in favor of `BuildProfile.stage` and `BuildProfile.guideVariant`.
     *   Export `PROFILE_TTL_MS = 24 * 60 * 60 * 1000` and `PROFILE_RETRY_COOLDOWN_MS = 60 * 60 * 1000` constants (or define in `src/state-store.ts` and re-export as needed).
 
-#### 2. [`src/state-store.ts`](../../../orca/workspaces/poe2-mcp/src/state-store.ts) (Modify)
+#### 2. [`src/state-store.ts`](../../src/state-store.ts) (Modify)
 
 *   **Type / Scope**: Local Persistence Layer (`state.json` `schemaVersion: 2`).
 *   **Proposed Changes**:
@@ -261,7 +261,7 @@ On `CharacterRecord`:
     *   Remove `setGuideStage` requirement on `char.guide` (or update `setGuideStage` to update `char.buildProfile.stage` if `buildProfile` exists, or reject with guidance pointing to `poe2_build_profile(action="set")`).
     *   Add pure helper `computeBuildContext(char, inferredFromSnapshot?, nowMs?)` returning `needsProfileSetup`, `profileStale`, `profileAgeHours`, `checkRecentlyFailed`, `hasTransitionTarget`, and `evidenceMode`.
 
-#### 3. [`src/server.ts`](../../../orca/workspaces/poe2-mcp/src/server.ts) (Modify)
+#### 3. [`src/server.ts`](../../src/server.ts) (Modify)
 
 *   **Type / Scope**: MCP Stdio Server Tool Surface (5 tools → 6 tools).
 *   **Proposed Changes**:
@@ -270,7 +270,7 @@ On `CharacterRecord`:
     *   In `poe2_import_pob`, when promoting or committing a character snapshot (`confirmHash` or direct commit), compare parsed `ascendancy` and main skill (`skills.find(s => s.isMainSkill)?.activeGem`) against `char.buildProfile`; attach `profileDriftWarning` when either differs.
     *   Keep existing 5 tools (`poe2_character`, `poe2_engine`, `poe2_import_pob`, `poe2_get_build_summary`, `poe2_simulate_change`) operational; update `poe2_character(action="set_guide_stage")` description or delegate cleanly to canonical `buildProfile.stage`.
 
-#### 4. [`skills/poe2-advisor/SKILL.md`](../../../orca/workspaces/poe2-mcp/skills/poe2-advisor/SKILL.md) (Modify)
+#### 4. [`skills/poe2-advisor/SKILL.md`](../../skills/poe2-advisor/SKILL.md) (Modify)
 
 *   **Type / Scope**: Host AI Advisor Skill Instructions.
 *   **Proposed Changes**:
@@ -280,14 +280,14 @@ On `CharacterRecord`:
     *   Add **24-Hour Freshness Protocol** — when `profileStale && !checkRecentlyFailed`, re-check `guideUrl`; call `set` on changes, `mark_checked(status="up_to_date")` when unchanged, or `mark_checked(status="failed")` on error (proceed with cached profile + 1-line warning). Keep Cloudflare/CAPTCHA non-bypass rules.
     *   Add **Key-Point-Logic Gated Transition Protocol** — verdict (`Go` / `Hold` / `Conditional`), `coreLogic` gate table (`pob_calculated` vs `guide_text_only` self-check checklist with zero fabricated numbers), change scope and step-by-step switch order, and `commit_transition` / `cancel_transition` handoff. Explicitly state that automatic gold respec cost calculation is out of scope.
 
-#### 5. [`README.md`](../../../orca/workspaces/poe2-mcp/README.md) (Modify)
+#### 5. [`README.md`](../../README.md) (Modify)
 
 *   **Type / Scope**: Project Documentation.
 *   **Proposed Changes**:
     *   Update `5-Tool MCP Surface` section header to `6-Tool MCP Surface` and add the `poe2_build_profile` row.
     *   Document the `schemaVersion: 2` `state.json` change and the 24-hour web-guide freshness workflow briefly in EN/KO.
 
-#### 6. [`tests/state-store.test.ts`](../../../orca/workspaces/poe2-mcp/tests/state-store.test.ts) (Modify)
+#### 6. [`tests/state-store.test.ts`](../../tests/state-store.test.ts) (Modify)
 
 *   **Type / Scope**: Unit Tests (`LocalStateStore`).
 *   **Proposed Changes**:
@@ -296,7 +296,7 @@ On `CharacterRecord`:
     *   Add tests for 24h TTL boundary (23h59m fresh vs 24h00m stale; no `guideUrl` always `profileStale: false`).
     *   Add tests for `setTransitionTarget`, atomic `commitTransition` (promotes target and clears `transitionTarget`), and `cancelTransition`.
 
-#### 7. [`tests/mcp-e2e.test.ts`](../../../orca/workspaces/poe2-mcp/tests/mcp-e2e.test.ts) (Modify)
+#### 7. [`tests/mcp-e2e.test.ts`](../../tests/mcp-e2e.test.ts) (Modify)
 
 *   **Type / Scope**: Live Stdio JSON-RPC E2E Tests.
 *   **Proposed Changes**:

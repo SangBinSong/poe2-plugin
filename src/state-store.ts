@@ -15,9 +15,11 @@ import {
   GuideRef,
   InferredSnapshotProfile,
   Poe2McpError,
+  POE_NINJA_REFRESH_COOLDOWN_MS,
   PROFILE_RETRY_COOLDOWN_MS,
   PROFILE_TTL_MS,
   ProviderKind,
+  RefreshCooldownStatus,
   SnapshotMeta,
   StateFile,
   TransitionTarget
@@ -1000,4 +1002,60 @@ export class LocalStateStore {
       .filter(Boolean)
       .map((l) => JSON.parse(l) as Record<string, unknown>);
   }
+
+  async checkAndRecordRefreshCooldown(
+    characterId?: string,
+    nowMs: number = Date.now()
+  ): Promise<{
+    characterId: string;
+    lastRefreshAt: string;
+    nextAllowedAt: string;
+    cooldownSeconds: number;
+  }> {
+    return this.withStateLock(async () => {
+      const state = this.loadState();
+      const char = this.getActiveOrTargetCharacter(state, characterId);
+      const status = getRefreshCooldownStatus(char, nowMs);
+      if (status.onCooldown) {
+        throw new Poe2McpError({
+          errorCode: "ERR_REFRESH_COOLDOWN",
+          message: `poe.ninja refresh is on a 1-minute cooldown. Wait ${status.remainingSeconds}s (until ${status.nextAllowedAt}) before refreshing again.`,
+          retryable: true
+        });
+      }
+      const lastRefreshAt = new Date(nowMs).toISOString();
+      const nextAllowedAt = new Date(nowMs + POE_NINJA_REFRESH_COOLDOWN_MS).toISOString();
+      char.lastRefreshAt = lastRefreshAt;
+      await this.saveState(state);
+      return {
+        characterId: char.id,
+        lastRefreshAt,
+        nextAllowedAt,
+        cooldownSeconds: POE_NINJA_REFRESH_COOLDOWN_MS / 1000
+      };
+    });
+  }
+}
+
+export function getRefreshCooldownStatus(
+  char: CharacterRecord,
+  nowMs: number = Date.now()
+): RefreshCooldownStatus {
+  if (!char.lastRefreshAt) {
+    return { onCooldown: false, remainingSeconds: 0, lastRefreshAt: null, nextAllowedAt: null };
+  }
+  const lastMs = Date.parse(char.lastRefreshAt);
+  if (!Number.isFinite(lastMs)) {
+    return { onCooldown: false, remainingSeconds: 0, lastRefreshAt: null, nextAllowedAt: null };
+  }
+  const elapsed = Math.max(0, nowMs - lastMs);
+  if (elapsed < POE_NINJA_REFRESH_COOLDOWN_MS) {
+    return {
+      onCooldown: true,
+      remainingSeconds: Math.ceil((POE_NINJA_REFRESH_COOLDOWN_MS - elapsed) / 1000),
+      lastRefreshAt: char.lastRefreshAt,
+      nextAllowedAt: new Date(lastMs + POE_NINJA_REFRESH_COOLDOWN_MS).toISOString()
+    };
+  }
+  return { onCooldown: false, remainingSeconds: 0, lastRefreshAt: char.lastRefreshAt, nextAllowedAt: null };
 }

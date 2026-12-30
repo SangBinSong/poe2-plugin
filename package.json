@@ -2,6 +2,7 @@
   "name": "poe2-mcp",
   "version": "0.2.0",
   "description": "Windows local MCP server and build advisor for Path of Exile 2",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"

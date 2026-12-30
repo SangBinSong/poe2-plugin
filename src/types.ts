@@ -6,6 +6,14 @@ export type EvidenceMode = "pob_calculated" | "guide_text_only" | "mixed";
 
 export const PROFILE_TTL_MS = 24 * 60 * 60 * 1000;
 export const PROFILE_RETRY_COOLDOWN_MS = 60 * 60 * 1000;
+export const POE_NINJA_REFRESH_COOLDOWN_MS = 60 * 1000;
+
+export interface RefreshCooldownStatus {
+  onCooldown: boolean;
+  remainingSeconds: number;
+  lastRefreshAt: string | null;
+  nextAllowedAt: string | null;
+}
 
 export interface BuildCoreLogic {
   summary: string;
@@ -105,6 +113,7 @@ export interface CharacterRecord {
   pendingSnapshot?: SnapshotMeta;
   stale: boolean;
   lastRefreshError?: string;
+  lastRefreshAt?: string;
   guide?: GuideRef;
   workingPatchXmlHash?: string;
   buildProfile?: BuildProfile;

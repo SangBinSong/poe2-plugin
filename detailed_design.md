@@ -2,7 +2,7 @@
 
 * **Author:** SangBinSong
 * **Date:** 2026-12-25
-* **Status:** Revised Draft (Post-EGM Review; derived from [concepts_brief.md](concepts_brief.md) and [HANDOFF.md](HANDOFF.md))
+* **Status:** Revised Draft (Post-EGM Review; derived from [concepts_brief.md](concepts_brief.md))
 * **Runtime:** Node.js 22 LTS (TypeScript, `@modelcontextprotocol/sdk`, `stdio` transport) + Out-of-Process Lua 5.1/LuaJIT Worker
 * **Target Hosts:** Codex and Antigravity on Windows (Kakao PoE2 first; GGG/Steam in Post-v1)
 

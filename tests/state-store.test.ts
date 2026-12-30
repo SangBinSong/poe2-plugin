@@ -4,8 +4,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { computeBuildContext, LocalStateStore, validatePoeNinjaUrl } from "../src/state-store.js";
-import { BuildProfileInput, Poe2McpError, PROFILE_RETRY_COOLDOWN_MS, PROFILE_TTL_MS, SnapshotMeta } from "../src/types.js";
+import {
+  computeBuildContext,
+  getRefreshCooldownStatus,
+  LocalStateStore,
+  validatePoeNinjaUrl
+} from "../src/state-store.js";
+import {
+  BuildProfileInput,
+  POE_NINJA_REFRESH_COOLDOWN_MS,
+  Poe2McpError,
+  PROFILE_RETRY_COOLDOWN_MS,
+  PROFILE_TTL_MS,
+  SnapshotMeta
+} from "../src/types.js";
 
 function createTempStore(): { store: LocalStateStore; dir: string } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "poe2-mcp-test-"));
@@ -528,6 +540,43 @@ test("LocalStateStore manages setTransitionTarget, atomic commitTransition, and 
     assert.equal(committed.buildProfile.buildName, "Endgame Lightning Arrow");
     assert.equal(store.loadState().characters[0]?.transitionTarget, undefined);
     assert.equal(store.loadState().characters[0]?.buildProfile?.buildName, "Endgame Lightning Arrow");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("LocalStateStore enforces 1-minute poe.ninja refresh cooldown via lastRefreshAt", async () => {
+  const { store, dir } = createTempStore();
+  try {
+    const t0 = Date.parse("2026-12-30T00:00:00.000Z");
+    const char = await store.registerCharacter({
+      label: "Refresh Char",
+      provider: "kakao",
+      characterPageUrl: "https://poe.ninja/poe2/builds/test"
+    });
+
+    assert.equal(getRefreshCooldownStatus(store.loadState().characters[0]!, t0).onCooldown, false);
+
+    const first = await store.checkAndRecordRefreshCooldown(char.id, t0);
+    assert.equal(first.lastRefreshAt, new Date(t0).toISOString());
+    assert.equal(first.cooldownSeconds, 60);
+
+    // 59s later -> rejected with ERR_REFRESH_COOLDOWN
+    await assert.rejects(
+      () => store.checkAndRecordRefreshCooldown(char.id, t0 + POE_NINJA_REFRESH_COOLDOWN_MS - 1000),
+      (err: unknown) => err instanceof Poe2McpError && err.envelope.errorCode === "ERR_REFRESH_COOLDOWN"
+    );
+
+    const mid = getRefreshCooldownStatus(
+      store.loadState().characters[0]!,
+      t0 + POE_NINJA_REFRESH_COOLDOWN_MS - 1000
+    );
+    assert.equal(mid.onCooldown, true);
+    assert.equal(mid.remainingSeconds, 1);
+
+    // Exactly 60s later -> allowed again and updates lastRefreshAt
+    const second = await store.checkAndRecordRefreshCooldown(char.id, t0 + POE_NINJA_REFRESH_COOLDOWN_MS);
+    assert.equal(second.lastRefreshAt, new Date(t0 + POE_NINJA_REFRESH_COOLDOWN_MS).toISOString());
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

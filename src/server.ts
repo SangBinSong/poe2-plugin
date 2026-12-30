@@ -384,6 +384,7 @@ server.tool(
       "select",
       "unlink",
       "open_page",
+      "record_refresh",
       "set_guide",
       "unlink_guide",
       "set_guide_stage",
@@ -467,8 +468,19 @@ server.tool(
           } catch {
             clipboardHashAtOpen = null;
           }
+          const cooldown = await store.checkAndRecordRefreshCooldown(args.characterId);
           const opened = await launchBrowserUrl(char.characterPageUrl);
-          return jsonResult({ opened, url: char.characterPageUrl });
+          return jsonResult({
+            opened,
+            url: char.characterPageUrl,
+            lastRefreshAt: cooldown.lastRefreshAt,
+            nextAllowedAt: cooldown.nextAllowedAt,
+            cooldownSeconds: cooldown.cooldownSeconds
+          });
+        }
+        case "record_refresh": {
+          const cooldown = await store.checkAndRecordRefreshCooldown(args.characterId);
+          return jsonResult({ allowed: true, ...cooldown });
         }
         case "set_guide": {
           if (!args.guideUrl) {

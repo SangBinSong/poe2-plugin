@@ -984,6 +984,21 @@ test("Build profile context gate, 24h freshness, transition lifecycle, and drift
     assert.equal(driftImport.status, "updated");
     assert.equal(typeof driftImport.profileDriftWarning, "string");
     assert.ok((driftImport.profileDriftWarning as string).includes("mainSkill"));
+
+    // 7. 1-minute poe.ninja refresh cooldown via record_refresh
+    const firstRefresh = parseToolJson(
+      await client.callTool({ name: "poe2_character", arguments: { action: "record_refresh" } })
+    );
+    assert.equal(firstRefresh.allowed, true);
+    assert.equal(firstRefresh.cooldownSeconds, 60);
+    assert.equal(typeof firstRefresh.lastRefreshAt, "string");
+
+    const secondRefresh = await client.callTool({
+      name: "poe2_character",
+      arguments: { action: "record_refresh" }
+    });
+    assert.equal(secondRefresh.isError, true);
+    assert.equal(parseToolJson(secondRefresh).errorCode, "ERR_REFRESH_COOLDOWN");
   } finally {
     await client.close();
     fs.rmSync(tempHome, { recursive: true, force: true });
