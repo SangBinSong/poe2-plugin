@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "name": "poe2-mcp",
   "displayName": "PoE2 Build Advisor",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Windows local MCP server and build advisor for Path of Exile 2 (Codex plugin)",
   "host": "codex",
   "platforms": ["win32"],

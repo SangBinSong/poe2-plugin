@@ -1021,7 +1021,7 @@ test("Standalone bundle/server.mjs runs without node_modules and serves all 6 MC
     cwd: tempDir,
     env: buildStringEnv({ POE2_MCP_HOME: tempHome })
   });
-  const client = new Client({ name: "poe2-bundle-smoke", version: "0.3.0" });
+  const client = new Client({ name: "poe2-bundle-smoke", version: "0.3.1" });
 
   try {
     await client.connect(transport);

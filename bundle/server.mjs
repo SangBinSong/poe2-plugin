@@ -29465,7 +29465,7 @@ async function launchBrowserUrl(rawUrl) {
 }
 var server = new McpServer({
   name: "poe2-mcp",
-  version: "0.3.0"
+  version: "0.3.1"
 });
 function normalizeComparable(value) {
   const trimmed = (value ?? "").trim().toLowerCase();
@@ -29917,7 +29917,7 @@ server.tool(
             stage: "import_pob_guide",
             durationMs: Date.now() - startMs,
             errorCode: code,
-            version: "0.3.0"
+            version: "0.3.1"
           });
           throw err;
         }
@@ -29984,7 +29984,7 @@ server.tool(
           stage: "import_pob",
           durationMs: Date.now() - startMs,
           errorCode: code,
-          version: "0.3.0"
+          version: "0.3.1"
         });
         throw err;
       }

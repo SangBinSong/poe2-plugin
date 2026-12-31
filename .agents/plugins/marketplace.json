@@ -1,0 +1,20 @@
+{
+  "name": "poe2",
+  "interface": {
+    "displayName": "PoE2 Build Advisor"
+  },
+  "plugins": [
+    {
+      "name": "poe2-mcp",
+      "source": {
+        "source": "local",
+        "path": "./"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Entertainment"
+    }
+  ]
+}
